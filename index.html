@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MumbleBugs</title>
+  <title>animaleseBox</title>
   <link rel="icon" type="image/png" href="./leaf.png" />
   <link rel="apple-touch-icon" href="./leaf.png" />
   <style>
@@ -415,7 +415,7 @@
     <header class="header">
       <div class="brand">
         <span id="statusDot" class="status-dot"></span>
-        <span>MumbleBugs</span>
+        <span>animaleseBox</span>
       </div>
       <button id="resetBtn" class="reset-btn" type="button" title="피치와 속도 초기화">↺ 초기화</button>
     </header>
@@ -626,15 +626,15 @@
 
     function saveSettings() {
       try {
-        localStorage.setItem("mumblebugs_pitch", pitchSlider.value);
-        localStorage.setItem("mumblebugs_speed", speedSlider.value);
+        localStorage.setItem("animaleseBox_pitch", pitchSlider.value);
+        localStorage.setItem("animaleseBox_speed", speedSlider.value);
       } catch {}
     }
 
     function loadSettings() {
       try {
-        const savedPitch = localStorage.getItem("mumblebugs_pitch");
-        const savedSpeed = localStorage.getItem("mumblebugs_speed");
+        const savedPitch = localStorage.getItem("animaleseBox_pitch");
+        const savedSpeed = localStorage.getItem("animaleseBox_speed");
         if (savedPitch) pitchSlider.value = savedPitch;
         if (savedSpeed) speedSlider.value = savedSpeed;
       } catch {}
