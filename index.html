@@ -440,9 +440,7 @@
             src="./leaf.png"
             alt="픽셀아트 나뭇잎"
           />
-          <!-- leaf.png가 아직 업로드되지 않았을 때 자동으로 표시되는 픽셀아트 SVG -->
           <svg id="leafSvg" class="leaf-svg" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
-            <!-- 외곽선 -->
             <path fill="#1b3d1d" d="
               M12,0 h2 v1 h-2 z
               M11,1 h1 v1 h-1 z M14,1 h1 v1 h-1 z
@@ -459,7 +457,6 @@
               M2,13 h2 v1 h-2 z M9,13 h2 v1 h-2 z
               M4,14 h6 v1 h-6 z
             "/>
-            <!-- 메인 초록 채우기 -->
             <path fill="#459a3e" d="
               M12,1 h2 v1 h-2 z
               M11,2 h2 v2 h-2 z
@@ -472,7 +469,6 @@
               M2,11 h6 v1 h-6 z
               M2,12 h6 v1 h-6 z
             "/>
-            <!-- 밝은 연두 하이라이트 -->
             <path fill="#75ce4c" d="
               M12,1 h1 v1 h-1 z
               M4,4 h2 v1 h-2 z
@@ -481,7 +477,6 @@
               M2,8 h1 v3 h-1 z
               M1,11 h1 v1 h-1 z
             "/>
-            <!-- 짙은 초록 음영 -->
             <path fill="#2e7430" d="
               M12,2 h1 v1 h-1 z
               M13,6 h1 v2 h-1 z
@@ -560,7 +555,6 @@
     const pitchValue = document.getElementById("pitchValue");
     const speedValue = document.getElementById("speedValue");
 
-    // leaf.png 로드 실패 시 내장 픽셀아트 SVG로 자동 전환
     leafImg.addEventListener("error", () => {
       leafImg.style.display = "none";
       leafSvg.style.display = "block";
@@ -576,25 +570,21 @@
     const activeSources = new Set();
     const soundCache = new Map();
 
-    // 초성 19개 -> 대응 알파벳 샘플 (ㅇ은 null 처리해 모음 사용)
     const CHO_MAP = [
       "g", "k", "n", "d", "t", "r", "m", "b", "p",
       "s", "s", null, "j", "j", "c", "k", "t", "p", "h"
     ];
 
-    // 중성 21개 -> 대표 모음 샘플
     const JUNG_MAP = [
       "a", "e", "y", "y", "u", "e", "y", "y", "o", "w",
       "w", "w", "y", "u", "w", "w", "w", "y", "u", "i", "i"
     ];
 
-    // 중성별 미세 피치 변화
     const JUNG_PITCH = [
       1.02, 1.05, 1.08, 1.08, 0.96, 1.05, 1.03, 1.07, 0.94, 1.0,
       1.04, 1.02, 0.98, 0.91, 0.96, 1.02, 1.06, 0.95, 0.97, 1.04, 1.1
     ];
 
-    // 한글 자모 단독 입력
     const JAMO_MAP = {
       "ㄱ": "g", "ㄲ": "k", "ㄴ": "n", "ㄷ": "d", "ㄸ": "t",
       "ㄹ": "r", "ㅁ": "m", "ㅂ": "b", "ㅃ": "p", "ㅅ": "s",
@@ -680,13 +670,54 @@
       leafVisual.classList.add(big ? "hop-big" : "hop");
     }
 
-    function ensureAudioContext() {
-      if (!audioCtx) {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    // iOS 사파리 오디오 세션 깨우기용 초짧은 무음 버퍼
+    function unlockSilentBuffer(ctx) {
+      try {
+        const silent = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(ctx.destination);
+        src.start(0);
+      } catch {}
+    }
+
+    // suspended 및 iOS 특유의 interrupted 상태까지 모두 안전하게 복구
+    async function ensureAudioContext() {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+
+      if (!audioCtx || audioCtx.state === "closed") {
         audioCtx = new AudioContextClass();
+        soundCache.clear();
       }
-      if (audioCtx.state === "suspended") {
-        audioCtx.resume();
+
+      if (audioCtx.state !== "running") {
+        try {
+          const resumePromise = audioCtx.resume();
+          unlockSilentBuffer(audioCtx);
+          await Promise.race([
+            resumePromise,
+            new Promise((resolve) => setTimeout(resolve, 350))
+          ]);
+        } catch {}
+      } else {
+        unlockSilentBuffer(audioCtx);
+      }
+
+      // 백그라운드 복귀 후 엔진이 얼어붙은 경우 새 AudioContext로 교체
+      if (audioCtx.state !== "running") {
+        try {
+          audioCtx.close();
+        } catch {}
+        audioCtx = new AudioContextClass();
+        soundCache.clear();
+        try {
+          const retryPromise = audioCtx.resume();
+          unlockSilentBuffer(audioCtx);
+          await Promise.race([
+            retryPromise,
+            new Promise((resolve) => setTimeout(resolve, 350))
+          ]);
+        } catch {}
       }
     }
 
@@ -882,7 +913,7 @@
     }
 
     function playBufferSample(sample, baseRate, full, userPitch, userSpeed) {
-      if (!audioCtx || !sample) return;
+      if (!audioCtx || audioCtx.state !== "running" || !sample) return;
 
       const now = audioCtx.currentTime;
       const source = audioCtx.createBufferSource();
@@ -940,6 +971,9 @@
       setPlayingState(true);
       playBtn.classList.add("loading");
 
+      await ensureAudioContext();
+      if (myToken !== playbackToken) return;
+
       const neededNames = [...new Set(tokens.filter((t) => t.type === "sound").map((t) => t.name))];
       await Promise.all(neededNames.map((name) => loadSound(name)));
 
@@ -947,7 +981,7 @@
       if (myToken !== playbackToken) return;
 
       for (const token of tokens) {
-        if (myToken !== playbackToken) return;
+        if (myToken !== playbackToken || document.hidden) return;
 
         const currentSpeed = getSpeed();
         const currentPitch = getPitch();
@@ -958,7 +992,7 @@
         }
 
         const sample = await loadSound(token.name);
-        if (myToken !== playbackToken) return;
+        if (myToken !== playbackToken || document.hidden) return;
 
         if (sample) {
           playBufferSample(sample, token.rate, token.full, currentPitch, currentSpeed);
@@ -981,9 +1015,26 @@
       setPlayingState(false);
     }
 
-    // 나뭇잎 클릭 시 현재 피치로 귀여운 미리듣기 효과음 재생
+    // 탭 전환이나 사파리 밖으로 나갈 때 깔끔하게 정지하고 오디오 세션을 일시정지
+    function handlePageHide() {
+      if (isPlaying) {
+        stopSpeaking();
+      }
+      if (audioCtx && audioCtx.state === "running") {
+        audioCtx.suspend().catch(() => {});
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        handlePageHide();
+      }
+    });
+
+    window.addEventListener("pagehide", handlePageHide);
+
     leafBtn.addEventListener("click", async () => {
-      ensureAudioContext();
+      await ensureAudioContext();
       const pick = CHIRP_SAMPLES[Math.floor(Math.random() * CHIRP_SAMPLES.length)];
       const isSpecial = pick === "deska" || pick === "gwah";
       triggerLeafHop(isSpecial);
@@ -994,8 +1045,6 @@
     });
 
     playBtn.addEventListener("click", () => {
-      ensureAudioContext();
-
       if (isPlaying) {
         stopSpeaking();
         return;
