@@ -1,4 +1,4 @@
-# MumbleBugs
+# animaleseBox
 
 텍스트를 동물의 숲 스타일의 옹알이 소리로 읽어주는 미니 웹앱입니다.
 
