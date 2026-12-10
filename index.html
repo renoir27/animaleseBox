@@ -4,7 +4,24 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MumbleBugs</title>
+  <link rel="icon" type="image/png" href="./leaf.png" />
+  <link rel="apple-touch-icon" href="./leaf.png" />
   <style>
+    :root {
+      --bg: #f3f1e7;
+      --bg-dot: #dfdcca;
+      --card: #fffdf8;
+      --tray: #eef2e7;
+      --ink: #213022;
+      --muted: #6c7c6d;
+      --line: #233324;
+      --green: #469445;
+      --green-dark: #255326;
+      --green-soft: #d9ecd5;
+      --amber: #f4be49;
+      --amber-dark: #9c6c13;
+    }
+
     * {
       box-sizing: border-box;
       -webkit-tap-highlight-color: transparent;
@@ -13,10 +30,12 @@
     html, body {
       margin: 0;
       padding: 0;
-      height: 100%;
-      background-color: #f7f6f2;
+      min-height: 100%;
+      background-color: var(--bg);
+      background-image: radial-gradient(var(--bg-dot) 1.25px, transparent 1.25px);
+      background-size: 18px 18px;
       font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", sans-serif;
-      color: #222;
+      color: var(--ink);
     }
 
     body {
@@ -24,90 +43,491 @@
       align-items: center;
       justify-content: center;
       min-height: 100dvh;
-      padding: 24px;
+      padding: 20px;
     }
 
-    .app {
+    .card {
       width: 100%;
-      max-width: 340px;
+      max-width: 376px;
+      background: var(--card);
+      border: 2.5px solid var(--line);
+      border-radius: 28px;
+      padding: 22px 20px 20px;
+      box-shadow: 0 10px 0 rgba(35, 51, 36, 0.1), 0 18px 36px rgba(35, 51, 36, 0.08);
       display: flex;
       flex-direction: column;
+      gap: 16px;
+    }
+
+    .header {
+      display: flex;
       align-items: center;
-      gap: 20px;
+      justify-content: space-between;
+      padding: 0 4px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #c6d3c4;
+      border: 1.5px solid var(--line);
+      transition: background-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .status-dot.active {
+      background: #61c952;
+      box-shadow: 0 0 0 4px rgba(97, 201, 82, 0.22);
+      transform: scale(1.1);
+    }
+
+    .reset-btn {
+      appearance: none;
+      border: 1.5px solid #cfd8cb;
+      background: var(--tray);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .reset-btn:hover {
+      border-color: var(--line);
+      color: var(--ink);
+    }
+
+    .reset-btn:active {
+      transform: translateY(1px);
+    }
+
+    .input-wrap {
+      position: relative;
+      width: 100%;
     }
 
     .text-input {
       width: 100%;
-      min-height: 76px;
-      padding: 18px 24px;
-      font-size: 18px;
-      line-height: 1.4;
-      color: #222;
+      min-height: 92px;
+      padding: 16px 38px 16px 18px;
+      font-size: 17px;
+      line-height: 1.5;
+      color: var(--ink);
       background-color: #ffffff;
-      border: 2px solid #222;
-      border-radius: 36px;
+      border: 2px solid var(--line);
+      border-radius: 20px;
       outline: none;
       resize: none;
-      text-align: center;
-      box-shadow: 0 4px 0 rgba(34, 34, 34, 0.08);
-      transition: transform 0.12s ease, box-shadow 0.12s ease;
+      box-shadow: inset 0 2px 5px rgba(33, 48, 34, 0.05);
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
 
     .text-input::placeholder {
-      color: #aaa;
+      color: #a3afa1;
     }
 
     .text-input:focus {
-      box-shadow: 0 6px 0 rgba(34, 34, 34, 0.12);
+      border-color: var(--green);
+      box-shadow: 0 0 0 4px rgba(70, 148, 69, 0.14);
     }
 
-    .play-btn {
-      width: 100%;
-      height: 68px;
+    .clear-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: none;
+      background: #eef2e7;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 0.12s ease, color 0.12s ease;
+    }
+
+    .clear-btn.visible {
+      display: flex;
+    }
+
+    .clear-btn:hover {
+      background: #dce5d5;
+      color: var(--ink);
+    }
+
+    /* 중앙 픽셀아트 나뭇잎 스테이지 */
+    .leaf-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 4px 0 2px;
+      position: relative;
+    }
+
+    .leaf-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 8px;
+      cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      background-color: #ffffff;
-      border: 2px solid #222;
-      border-radius: 14px;
+      position: relative;
+      border-radius: 24px;
+      transition: transform 0.12s ease;
+    }
+
+    .leaf-btn::before {
+      content: "";
+      position: absolute;
+      width: 82px;
+      height: 82px;
+      border-radius: 50%;
+      background: radial-gradient(circle, var(--green-soft) 0%, rgba(217, 236, 213, 0) 72%);
+      z-index: 0;
+      transition: transform 0.2s ease, opacity 0.2s ease;
+    }
+
+    .leaf-btn:active {
+      transform: scale(0.92);
+    }
+
+    .leaf-visual {
+      width: 74px;
+      height: 74px;
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform-origin: center bottom;
+      filter: drop-shadow(0 4px 0 rgba(35, 51, 36, 0.12));
+    }
+
+    .leaf-img,
+    .leaf-svg {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      user-select: none;
+      pointer-events: none;
+    }
+
+    .leaf-svg {
+      display: none;
+    }
+
+    .leaf-visual.hop {
+      animation: leafHop 115ms cubic-bezier(0.22, 1.35, 0.36, 1);
+    }
+
+    .leaf-visual.hop-big {
+      animation: leafHopBig 210ms cubic-bezier(0.22, 1.4, 0.36, 1);
+    }
+
+    @keyframes leafHop {
+      0% { transform: translateY(0) scale(1, 1) rotate(0deg); }
+      45% { transform: translateY(-7px) scale(1.06, 0.96) rotate(var(--tilt, -4deg)); }
+      100% { transform: translateY(0) scale(1, 1) rotate(0deg); }
+    }
+
+    @keyframes leafHopBig {
+      0% { transform: translateY(0) scale(1) rotate(0deg); }
+      40% { transform: translateY(-12px) scale(1.14) rotate(var(--tilt, 7deg)); }
+      100% { transform: translateY(0) scale(1) rotate(0deg); }
+    }
+
+    .leaf-hint {
+      margin-top: 2px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #8f9e8e;
+      letter-spacing: 0.02em;
+    }
+
+    /* 피치 & 속도 조절바 트레이 */
+    .controls {
+      background: var(--tray);
+      border: 2px solid #d7e1cf;
+      border-radius: 18px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .control-row {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .control-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .control-label {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .control-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--green-dark);
+      background: #ffffff;
+      border: 1.5px solid #cbd9c4;
+      padding: 2px 8px;
+      border-radius: 999px;
+      min-width: 52px;
+      text-align: center;
+    }
+
+    .slider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: linear-gradient(
+        to right,
+        var(--green) 0%,
+        var(--green) var(--pct, 50%),
+        #d2dccb var(--pct, 50%),
+        #d2dccb 100%
+      );
+      outline: none;
       cursor: pointer;
-      box-shadow: 0 4px 0 #222;
-      transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.12s ease;
+    }
+
+    .slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 2.5px solid var(--line);
+      box-shadow: 0 2px 0 rgba(35, 51, 36, 0.25);
+      cursor: pointer;
+      transition: transform 0.1s ease, background-color 0.12s ease;
+    }
+
+    .slider::-webkit-slider-thumb:hover {
+      background: var(--green-soft);
+      transform: scale(1.06);
+    }
+
+    .slider::-webkit-slider-thumb:active {
+      transform: scale(0.95);
+    }
+
+    .slider::-moz-range-thumb {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 2.5px solid var(--line);
+      box-shadow: 0 2px 0 rgba(35, 51, 36, 0.25);
+      cursor: pointer;
+    }
+
+    /* 재생 버튼 */
+    .play-btn {
+      width: 100%;
+      height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      background-color: var(--green);
+      color: #ffffff;
+      border: 2.5px solid var(--line);
+      border-radius: 16px;
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      box-shadow: 0 4px 0 var(--green-dark);
+      transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.15s ease;
     }
 
     .play-btn:active {
       transform: translateY(3px);
-      box-shadow: 0 1px 0 #222;
+      box-shadow: 0 1px 0 var(--green-dark);
     }
 
     .play-btn.playing {
-      background-color: #fff3c4;
+      background-color: var(--amber);
+      color: var(--ink);
+      box-shadow: 0 4px 0 var(--amber-dark);
+    }
+
+    .play-btn.playing:active {
+      box-shadow: 0 1px 0 var(--amber-dark);
     }
 
     .play-btn.loading {
-      opacity: 0.7;
+      opacity: 0.78;
     }
 
     .play-btn svg {
-      width: 28px;
-      height: 28px;
-      fill: none;
-      stroke: #222;
-      stroke-width: 2.5;
+      width: 22px;
+      height: 22px;
+      fill: currentColor;
+      stroke: currentColor;
+      stroke-width: 1.8;
       stroke-linejoin: round;
       stroke-linecap: round;
     }
   </style>
 </head>
 <body>
-  <main class="app">
-    <textarea
-      id="textInput"
-      class="text-input"
-      rows="2"
-      placeholder="Text"
-      aria-label="대사 입력"
-    ></textarea>
+  <main class="card">
+    <header class="header">
+      <div class="brand">
+        <span id="statusDot" class="status-dot"></span>
+        <span>MumbleBugs</span>
+      </div>
+      <button id="resetBtn" class="reset-btn" type="button" title="피치와 속도 초기화">↺ 초기화</button>
+    </header>
+
+    <div class="input-wrap">
+      <textarea
+        id="textInput"
+        class="text-input"
+        rows="3"
+        placeholder="여기에 대사를 입력해 보세요!"
+        aria-label="대사 입력"
+      ></textarea>
+      <button id="clearBtn" class="clear-btn" type="button" aria-label="입력 지우기">×</button>
+    </div>
+
+    <div class="leaf-stage">
+      <button id="leafBtn" class="leaf-btn" type="button" aria-label="나뭇잎 소리 미리듣기" title="톡 눌러서 목소리 미리듣기">
+        <div id="leafVisual" class="leaf-visual">
+          <img
+            id="leafImg"
+            class="leaf-img"
+            src="./leaf.png"
+            alt="픽셀아트 나뭇잎"
+          />
+          <!-- leaf.png가 아직 업로드되지 않았을 때 자동으로 표시되는 픽셀아트 SVG -->
+          <svg id="leafSvg" class="leaf-svg" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+            <!-- 외곽선 -->
+            <path fill="#1b3d1d" d="
+              M12,0 h2 v1 h-2 z
+              M11,1 h1 v1 h-1 z M14,1 h1 v1 h-1 z
+              M10,2 h1 v2 h-1 z M13,2 h1 v1 h-1 z
+              M4,3 h5 v1 h-5 z M12,3 h1 v1 h-1 z
+              M3,4 h1 v1 h-1 z M9,4 h1 v1 h-1 z M11,4 h2 v1 h-2 z
+              M2,5 h1 v3 h-1 z M13,5 h1 v1 h-1 z
+              M14,6 h1 v5 h-1 z
+              M1,8 h1 v3 h-1 z M9,8 h4 v1 h-4 z
+              M8,9 h1 v1 h-1 z M12,9 h1 v3 h-1 z
+              M7,10 h1 v1 h-1 z
+              M0,11 h1 v2 h-1 z M8,11 h1 v1 h-1 z M13,11 h1 v1 h-1 z
+              M1,12 h1 v1 h-1 z M9,12 h1 v1 h-1 z M12,12 h1 v1 h-1 z
+              M2,13 h2 v1 h-2 z M9,13 h2 v1 h-2 z
+              M4,14 h6 v1 h-6 z
+            "/>
+            <!-- 메인 초록 채우기 -->
+            <path fill="#459a3e" d="
+              M12,1 h2 v1 h-2 z
+              M11,2 h2 v2 h-2 z
+              M5,4 h4 v1 h-4 z M10,4 h1 v1 h-1 z
+              M4,5 h9 v1 h-9 z
+              M4,6 h9 v2 h-9 z
+              M3,8 h6 v1 h-6 z
+              M3,9 h5 v1 h-5 z
+              M3,10 h4 v1 h-4 z
+              M2,11 h6 v1 h-6 z
+              M2,12 h6 v1 h-6 z
+            "/>
+            <!-- 밝은 연두 하이라이트 -->
+            <path fill="#75ce4c" d="
+              M12,1 h1 v1 h-1 z
+              M4,4 h2 v1 h-2 z
+              M3,5 h2 v1 h-2 z
+              M3,6 h1 v2 h-1 z
+              M2,8 h1 v3 h-1 z
+              M1,11 h1 v1 h-1 z
+            "/>
+            <!-- 짙은 초록 음영 -->
+            <path fill="#2e7430" d="
+              M12,2 h1 v1 h-1 z
+              M13,6 h1 v2 h-1 z
+              M13,8 h1 v3 h-1 z
+              M8,12 h1 v1 h-1 z
+              M4,13 h5 v1 h-5 z
+            "/>
+          </svg>
+        </div>
+      </button>
+      <span class="leaf-hint">나뭇잎을 톡 눌러 미리듣기</span>
+    </div>
+
+    <section class="controls" aria-label="목소리 조절">
+      <div class="control-row">
+        <div class="control-head">
+          <label class="control-label" for="pitchSlider">🎵 피치</label>
+          <span id="pitchValue" class="control-value">1.00x</span>
+        </div>
+        <input
+          id="pitchSlider"
+          class="slider"
+          type="range"
+          min="0.65"
+          max="1.55"
+          step="0.05"
+          value="1.00"
+        />
+      </div>
+
+      <div class="control-row">
+        <div class="control-head">
+          <label class="control-label" for="speedSlider">⚡ 속도</label>
+          <span id="speedValue" class="control-value">1.00x</span>
+        </div>
+        <input
+          id="speedSlider"
+          class="slider"
+          type="range"
+          min="0.60"
+          max="1.60"
+          step="0.05"
+          value="1.00"
+        />
+      </div>
+    </section>
 
     <button id="playBtn" class="play-btn" type="button" aria-label="재생">
       <svg id="playIcon" viewBox="0 0 24 24">
@@ -116,14 +536,39 @@
       <svg id="stopIcon" viewBox="0 0 24 24" style="display: none;">
         <rect x="6" y="6" width="12" height="12" rx="1.5" />
       </svg>
+      <span id="playLabel">말하기</span>
     </button>
   </main>
 
   <script>
     const textInput = document.getElementById("textInput");
+    const clearBtn = document.getElementById("clearBtn");
     const playBtn = document.getElementById("playBtn");
     const playIcon = document.getElementById("playIcon");
     const stopIcon = document.getElementById("stopIcon");
+    const playLabel = document.getElementById("playLabel");
+    const statusDot = document.getElementById("statusDot");
+    const resetBtn = document.getElementById("resetBtn");
+
+    const leafBtn = document.getElementById("leafBtn");
+    const leafVisual = document.getElementById("leafVisual");
+    const leafImg = document.getElementById("leafImg");
+    const leafSvg = document.getElementById("leafSvg");
+
+    const pitchSlider = document.getElementById("pitchSlider");
+    const speedSlider = document.getElementById("speedSlider");
+    const pitchValue = document.getElementById("pitchValue");
+    const speedValue = document.getElementById("speedValue");
+
+    // leaf.png 로드 실패 시 내장 픽셀아트 SVG로 자동 전환
+    leafImg.addEventListener("error", () => {
+      leafImg.style.display = "none";
+      leafSvg.style.display = "block";
+    });
+    if (leafImg.complete && leafImg.naturalWidth === 0) {
+      leafImg.style.display = "none";
+      leafSvg.style.display = "block";
+    }
 
     let audioCtx = null;
     let isPlaying = false;
@@ -131,7 +576,7 @@
     const activeSources = new Set();
     const soundCache = new Map();
 
-    // 초성 19개 -> 대응 알파벳 샘플 (ㅇ은 무음이므로 null 처리해 모음 사용)
+    // 초성 19개 -> 대응 알파벳 샘플 (ㅇ은 null 처리해 모음 사용)
     const CHO_MAP = [
       "g", "k", "n", "d", "t", "r", "m", "b", "p",
       "s", "s", null, "j", "j", "c", "k", "t", "p", "h"
@@ -143,13 +588,13 @@
       "w", "w", "y", "u", "w", "w", "w", "y", "u", "i", "i"
     ];
 
-    // 중성별 미세 피치 변화 (말투에 리듬감 부여)
+    // 중성별 미세 피치 변화
     const JUNG_PITCH = [
       1.02, 1.05, 1.08, 1.08, 0.96, 1.05, 1.03, 1.07, 0.94, 1.0,
       1.04, 1.02, 0.98, 0.91, 0.96, 1.02, 1.06, 0.95, 0.97, 1.04, 1.1
     ];
 
-    // 한글 자모 단독 입력 (ㅋㅋ, ㅎㅎ, ㅠㅠ 등)
+    // 한글 자모 단독 입력
     const JAMO_MAP = {
       "ㄱ": "g", "ㄲ": "k", "ㄴ": "n", "ㄷ": "d", "ㄸ": "t",
       "ㄹ": "r", "ㅁ": "m", "ㅂ": "b", "ㅃ": "p", "ㅅ": "s",
@@ -159,6 +604,81 @@
       "ㅔ": "e", "ㅕ": "y", "ㅖ": "y", "ㅗ": "o", "ㅛ": "y",
       "ㅜ": "u", "ㅠ": "u", "ㅡ": "u", "ㅣ": "i"
     };
+
+    const CHIRP_SAMPLES = ["a", "e", "i", "o", "u", "m", "b", "p", "deska", "gwah"];
+
+    function getPitch() {
+      return parseFloat(pitchSlider.value) || 1.0;
+    }
+
+    function getSpeed() {
+      return parseFloat(speedSlider.value) || 1.0;
+    }
+
+    function updateSliderVisual(slider, labelEl) {
+      const min = parseFloat(slider.min);
+      const max = parseFloat(slider.max);
+      const val = parseFloat(slider.value);
+      const pct = ((val - min) / (max - min)) * 100;
+      slider.style.setProperty("--pct", `${pct}%`);
+      labelEl.textContent = `${val.toFixed(2)}x`;
+    }
+
+    function saveSettings() {
+      try {
+        localStorage.setItem("mumblebugs_pitch", pitchSlider.value);
+        localStorage.setItem("mumblebugs_speed", speedSlider.value);
+      } catch {}
+    }
+
+    function loadSettings() {
+      try {
+        const savedPitch = localStorage.getItem("mumblebugs_pitch");
+        const savedSpeed = localStorage.getItem("mumblebugs_speed");
+        if (savedPitch) pitchSlider.value = savedPitch;
+        if (savedSpeed) speedSlider.value = savedSpeed;
+      } catch {}
+      updateSliderVisual(pitchSlider, pitchValue);
+      updateSliderVisual(speedSlider, speedValue);
+    }
+
+    pitchSlider.addEventListener("input", () => {
+      updateSliderVisual(pitchSlider, pitchValue);
+      saveSettings();
+    });
+
+    speedSlider.addEventListener("input", () => {
+      updateSliderVisual(speedSlider, speedValue);
+      saveSettings();
+    });
+
+    resetBtn.addEventListener("click", () => {
+      pitchSlider.value = "1.00";
+      speedSlider.value = "1.00";
+      updateSliderVisual(pitchSlider, pitchValue);
+      updateSliderVisual(speedSlider, speedValue);
+      saveSettings();
+      triggerLeafHop(false);
+    });
+
+    function updateClearButton() {
+      clearBtn.classList.toggle("visible", textInput.value.length > 0);
+    }
+
+    textInput.addEventListener("input", updateClearButton);
+    clearBtn.addEventListener("click", () => {
+      textInput.value = "";
+      updateClearButton();
+      textInput.focus();
+    });
+
+    function triggerLeafHop(big = false) {
+      const tilt = (Math.random() > 0.5 ? 1 : -1) * (big ? 8 : 5);
+      leafVisual.style.setProperty("--tilt", `${tilt}deg`);
+      leafVisual.classList.remove("hop", "hop-big");
+      void leafVisual.offsetWidth;
+      leafVisual.classList.add(big ? "hop-big" : "hop");
+    }
 
     function ensureAudioContext() {
       if (!audioCtx) {
@@ -173,12 +693,13 @@
     function setPlayingState(playing) {
       isPlaying = playing;
       playBtn.classList.toggle("playing", playing);
+      statusDot.classList.toggle("active", playing);
       playIcon.style.display = playing ? "none" : "block";
       stopIcon.style.display = playing ? "block" : "none";
+      playLabel.textContent = playing ? "멈추기" : "말하기";
       playBtn.setAttribute("aria-label", playing ? "정지" : "재생");
     }
 
-    // MP3 앞부분의 미세한 무음(인코더 딜레이)을 찾아 시작 지점을 계산
     function detectStartOffset(audioBuffer) {
       const data = audioBuffer.getChannelData(0);
       const threshold = 0.015;
@@ -210,7 +731,6 @@
       const promise = (async () => {
         try {
           let loaded = await fetchAndDecode(`./sounds/${name}.mp3`);
-          // 혹시 0.ogg.mp3 그대로 올려두셨을 경우를 대비한 예비 안전장치
           if (!loaded && name === "0") {
             loaded = await fetchAndDecode(`./sounds/0.ogg.mp3`);
           }
@@ -224,7 +744,6 @@
       return promise;
     }
 
-    // 입력 텍스트를 재생할 토큰(소리 + 피치 + 간격) 목록으로 변환
     function tokenizeText(text) {
       const chars = Array.from(text);
       const tokens = [];
@@ -243,7 +762,6 @@
           continue;
         }
 
-        // 느낌표 처리: '!!' 이상이면 gwah, 단독 '!'면 exclamation
         if (ch === "!") {
           if (next === "!") {
             while (chars[i + 1] === "!") i++;
@@ -252,6 +770,7 @@
               name: "gwah",
               rate: 1.0,
               full: true,
+              bigHop: true,
               delay: 260
             });
           } else {
@@ -260,13 +779,13 @@
               name: "exclamation",
               rate: 1.02,
               full: true,
+              bigHop: true,
               delay: 210
             });
           }
           continue;
         }
 
-        // 물음표 처리: 문장 끝이나 공백 앞이면 deska, 연속이면 question
         if (ch === "?") {
           const isEnd = !next || /\s/.test(next);
           if (next === "?") {
@@ -276,6 +795,7 @@
               name: "question",
               rate: 1.02,
               full: true,
+              bigHop: true,
               delay: 220
             });
           } else {
@@ -284,13 +804,13 @@
               name: isEnd ? "deska" : "question",
               rate: 1.0,
               full: true,
+              bigHop: true,
               delay: isEnd ? 280 : 210
             });
           }
           continue;
         }
 
-        // 물결표 처리
         if (ch === "~") {
           while (chars[i + 1] === "~") i++;
           tokens.push({
@@ -298,6 +818,7 @@
             name: "tilde",
             rate: 1.0,
             full: true,
+            bigHop: true,
             delay: 220
           });
           continue;
@@ -307,7 +828,6 @@
         const isBeforeQuestion = next === "?";
         const isBeforeExclaim = next === "!";
 
-        // 완성형 한글 (가 ~ 힣)
         if (code >= 0xAC00 && code <= 0xD7A3) {
           const offset = code - 0xAC00;
           const cho = Math.floor(offset / 588);
@@ -323,24 +843,24 @@
             name: soundName,
             rate,
             full: false,
+            bigHop: false,
             delay: 82
           });
           continue;
         }
 
-        // 한글 단독 자모
         if (JAMO_MAP[ch]) {
           tokens.push({
             type: "sound",
             name: JAMO_MAP[ch],
             rate: 1.04,
             full: false,
+            bigHop: false,
             delay: 78
           });
           continue;
         }
 
-        // 영문 알파벳 및 숫자
         const lower = ch.toLowerCase();
         if (/^[a-z0-9]$/.test(lower)) {
           let rate = 1.02;
@@ -352,6 +872,7 @@
             name: lower,
             rate,
             full: false,
+            bigHop: false,
             delay: 76
           });
         }
@@ -360,7 +881,7 @@
       return tokens;
     }
 
-    function playBufferSample(sample, rate, full) {
+    function playBufferSample(sample, baseRate, full, userPitch, userSpeed) {
       if (!audioCtx || !sample) return;
 
       const now = audioCtx.currentTime;
@@ -369,17 +890,20 @@
 
       source.buffer = sample.buffer;
       const jitter = full ? 1 : (0.96 + Math.random() * 0.08);
-      source.playbackRate.setValueAtTime(rate * jitter, now);
+      const effectivePitch = full ? (1 + (userPitch - 1) * 0.7) : userPitch;
+      const finalRate = Math.max(0.45, Math.min(2.4, baseRate * effectivePitch * jitter));
+      source.playbackRate.setValueAtTime(finalRate, now);
 
-      const playableDuration = Math.max(0.04, (sample.buffer.duration - sample.offset) / (rate * jitter));
-      const clipDuration = full ? playableDuration : Math.min(playableDuration, 0.135);
+      const playableDuration = Math.max(0.04, (sample.buffer.duration - sample.offset) / finalRate);
+      const speedAdjustedCap = 0.135 / Math.pow(userSpeed, 0.45);
+      const clipDuration = full ? playableDuration : Math.min(playableDuration, speedAdjustedCap);
 
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.9, now + 0.008);
+      gain.gain.linearRampToValueAtTime(0.92, now + 0.008);
 
       if (!full) {
-        const fadeStart = Math.max(0.03, clipDuration - 0.028);
-        gain.gain.setValueAtTime(0.9, now + fadeStart);
+        const fadeStart = Math.max(0.025, clipDuration - 0.026);
+        gain.gain.setValueAtTime(0.92, now + fadeStart);
         gain.gain.exponentialRampToValueAtTime(0.001, now + clipDuration);
       }
 
@@ -416,7 +940,6 @@
       setPlayingState(true);
       playBtn.classList.add("loading");
 
-      // 재생에 필요한 파일만 먼저 한꺼번에 불러오기
       const neededNames = [...new Set(tokens.filter((t) => t.type === "sound").map((t) => t.name))];
       await Promise.all(neededNames.map((name) => loadSound(name)));
 
@@ -426,8 +949,11 @@
       for (const token of tokens) {
         if (myToken !== playbackToken) return;
 
+        const currentSpeed = getSpeed();
+        const currentPitch = getPitch();
+
         if (token.type === "pause") {
-          await sleep(token.delay);
+          await sleep(Math.max(25, Math.round(token.delay / currentSpeed)));
           continue;
         }
 
@@ -435,12 +961,14 @@
         if (myToken !== playbackToken) return;
 
         if (sample) {
-          playBufferSample(sample, token.rate, token.full);
+          playBufferSample(sample, token.rate, token.full, currentPitch, currentSpeed);
+          triggerLeafHop(token.bigHop);
         }
-        await sleep(token.delay);
+
+        await sleep(Math.max(28, Math.round(token.delay / currentSpeed)));
       }
 
-      await sleep(160);
+      await sleep(150);
       if (myToken === playbackToken) {
         setPlayingState(false);
       }
@@ -453,6 +981,18 @@
       setPlayingState(false);
     }
 
+    // 나뭇잎 클릭 시 현재 피치로 귀여운 미리듣기 효과음 재생
+    leafBtn.addEventListener("click", async () => {
+      ensureAudioContext();
+      const pick = CHIRP_SAMPLES[Math.floor(Math.random() * CHIRP_SAMPLES.length)];
+      const isSpecial = pick === "deska" || pick === "gwah";
+      triggerLeafHop(isSpecial);
+      const sample = await loadSound(pick);
+      if (sample) {
+        playBufferSample(sample, 1.02, isSpecial, getPitch(), getSpeed());
+      }
+    });
+
     playBtn.addEventListener("click", () => {
       ensureAudioContext();
 
@@ -464,6 +1004,7 @@
       const content = textInput.value.trim();
       if (!content) {
         textInput.focus();
+        triggerLeafHop(false);
         return;
       }
 
@@ -476,6 +1017,9 @@
         playBtn.click();
       }
     });
+
+    loadSettings();
+    updateClearButton();
   </script>
 </body>
 </html>
