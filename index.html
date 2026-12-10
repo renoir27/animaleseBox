@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Animalese</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background-color: #f7f6f2;
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", sans-serif;
+      color: #222;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100dvh;
+      padding: 24px;
+    }
+
+    .app {
+      width: 100%;
+      max-width: 340px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .text-input {
+      width: 100%;
+      min-height: 76px;
+      padding: 18px 24px;
+      font-size: 18px;
+      line-height: 1.4;
+      color: #222;
+      background-color: #ffffff;
+      border: 2px solid #222;
+      border-radius: 36px;
+      outline: none;
+      resize: none;
+      text-align: center;
+      box-shadow: 0 4px 0 rgba(34, 34, 34, 0.08);
+      transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    .text-input::placeholder {
+      color: #aaa;
+    }
+
+    .text-input:focus {
+      box-shadow: 0 6px 0 rgba(34, 34, 34, 0.12);
+    }
+
+    .play-btn {
+      width: 100%;
+      height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background-color: #ffffff;
+      border: 2px solid #222;
+      border-radius: 14px;
+      cursor: pointer;
+      box-shadow: 0 4px 0 #222;
+      transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.12s ease;
+    }
+
+    .play-btn:active {
+      transform: translateY(3px);
+      box-shadow: 0 1px 0 #222;
+    }
+
+    .play-btn.playing {
+      background-color: #fff3c4;
+    }
+
+    .play-btn svg {
+      width: 28px;
+      height: 28px;
+      fill: none;
+      stroke: #222;
+      stroke-width: 2.5;
+      stroke-linejoin: round;
+      stroke-linecap: round;
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <textarea
+      id="textInput"
+      class="text-input"
+      rows="2"
+      placeholder="Text"
+      aria-label="대사 입력"
+    ></textarea>
+
+    <button id="playBtn" class="play-btn" type="button" aria-label="재생">
+      <svg id="playIcon" viewBox="0 0 24 24">
+        <polygon points="7,5 19,12 7,19" />
+      </svg>
+      <svg id="stopIcon" viewBox="0 0 24 24" style="display: none;">
+        <rect x="6" y="6" width="12" height="12" rx="1.5" />
+      </svg>
+    </button>
+  </main>
+
+  <script>
+    const textInput = document.getElementById("textInput");
+    const playBtn = document.getElementById("playBtn");
+    const playIcon = document.getElementById("playIcon");
+    const stopIcon = document.getElementById("stopIcon");
+
+    let audioCtx = null;
+    let isPlaying = false;
+    let playbackToken = 0;
+
+    // 한글 중성(모음) 21개에 대응하는 포먼트 필터 주파수 (아/이/우/에/오 음색 구분)
+    const VOWEL_FORMANTS = [
+      1150, // ㅏ
+      1550, // ㅐ
+      1300, // ㅑ
+      1650, // ㅒ
+      950,  // ㅓ
+      1700, // ㅔ
+      1100, // ㅕ
+      1800, // ㅖ
+      820,  // ㅗ
+      1050, // ㅘ
+      1400, // ㅙ
+      1350, // ㅚ
+      900,  // ㅛ
+      720,  // ㅜ
+      920,  // ㅝ
+      1450, // ㅞ
+      1500, // ㅟ
+      850,  // ㅠ
+      1250, // ㅡ
+      1600, // ㅢ
+      2150  // ㅣ
+    ];
+
+    function ensureAudioContext() {
+      if (!audioCtx) {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioContextClass();
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume();
+      }
+    }
+
+    function setPlayingState(playing) {
+      isPlaying = playing;
+      playBtn.classList.toggle("playing", playing);
+      playIcon.style.display = playing ? "none" : "block";
+      stopIcon.style.display = playing ? "block" : "none";
+      playBtn.setAttribute("aria-label", playing ? "정지" : "재생");
+    }
+
+    function getSyllableParams(char) {
+      const code = char.charCodeAt(0);
+      const basePitch = 430; // 귀여운 주민 톤 기본 피치 (Hz)
+
+      // 완성형 한글 (가 ~ 힣)
+      if (code >= 0xAC00 && code <= 0xD7A3) {
+        const offset = code - 0xAC00;
+        const cho = Math.floor(offset / 588);
+        const jung = Math.floor((offset % 588) / 28);
+        const jong = offset % 28;
+
+        const formant = VOWEL_FORMANTS[jung] || 1200;
+        const pitchOffset = ((cho % 7) - 3) * 18 + (jong > 0 ? -15 : 10);
+        return {
+          pitch: basePitch + pitchOffset,
+          formant
+        };
+      }
+
+      // 영문, 숫자, 한글 자모 등
+      const hash = (code * 37) % 11;
+      return {
+        pitch: basePitch + (hash - 5) * 20,
+        formant: 950 + (hash * 110)
+      };
+    }
+
+    function playSyllable(char, inflection = "normal") {
+      if (!audioCtx) return;
+
+      const now = audioCtx.currentTime;
+      const duration = 0.068;
+      const { pitch, formant } = getSyllableParams(char);
+      const jitter = (Math.random() - 0.5) * 26;
+      const startFreq = pitch + jitter;
+
+      const osc = audioCtx.createOscillator();
+      const filter = audioCtx.createBiquadFilter();
+      const gain = audioCtx.createGain();
+
+      // 삼각파+톱니파 느낌의 보이스 소스로 톱니파를 필터링
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(startFreq, now);
+
+      if (inflection === "question") {
+        osc.frequency.exponentialRampToValueAtTime(startFreq * 1.38, now + duration);
+      } else if (inflection === "exclaim") {
+        osc.frequency.setValueAtTime(startFreq * 1.15, now);
+        osc.frequency.exponentialRampToValueAtTime(startFreq * 0.95, now + duration);
+      } else {
+        osc.frequency.exponentialRampToValueAtTime(startFreq * 1.07, now + duration * 0.45);
+        osc.frequency.exponentialRampToValueAtTime(startFreq * 0.94, now + duration);
+      }
+
+      // 모음 음색을 흉내 내는 밴드패스 필터
+      filter.type = "bandpass";
+      filter.frequency.setValueAtTime(formant, now);
+      filter.Q.setValueAtTime(2.8, now);
+
+      // 짧고 통통 튀는 엔벨로프
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.28, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(audioCtx.destination);
+
+      osc.start(now);
+      osc.stop(now + duration + 0.015);
+    }
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    async function speakText(text) {
+      const myToken = ++playbackToken;
+      setPlayingState(true);
+
+      const chars = Array.from(text);
+
+      for (let i = 0; i < chars.length; i++) {
+        if (myToken !== playbackToken) return;
+
+        const ch = chars[i];
+        const next = chars[i + 1] || "";
+
+        if (/\s/.test(ch)) {
+          await sleep(65);
+          continue;
+        }
+
+        if (/[,.…~]/.test(ch)) {
+          await sleep(140);
+          continue;
+        }
+
+        if (/[!?]/.test(ch)) {
+          await sleep(180);
+          continue;
+        }
+
+        let inflection = "normal";
+        if (next === "?") inflection = "question";
+        else if (next === "!") inflection = "exclaim";
+
+        playSyllable(ch, inflection);
+        await sleep(74);
+      }
+
+      if (myToken === playbackToken) {
+        setPlayingState(false);
+      }
+    }
+
+    function stopSpeaking() {
+      playbackToken++;
+      setPlayingState(false);
+    }
+
+    playBtn.addEventListener("click", () => {
+      ensureAudioContext();
+
+      if (isPlaying) {
+        stopSpeaking();
+        return;
+      }
+
+      const content = textInput.value.trim();
+      if (!content) {
+        textInput.focus();
+        return;
+      }
+
+      speakText(content);
+    });
+
+    textInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        playBtn.click();
+      }
+    });
+  </script>
+</body>
+</html>
