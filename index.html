@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Animalese</title>
+  <title>MumbleBugs</title>
   <style>
     * {
       box-sizing: border-box;
@@ -84,6 +84,10 @@
       background-color: #fff3c4;
     }
 
+    .play-btn.loading {
+      opacity: 0.7;
+    }
+
     .play-btn svg {
       width: 28px;
       height: 28px;
@@ -124,31 +128,37 @@
     let audioCtx = null;
     let isPlaying = false;
     let playbackToken = 0;
+    const activeSources = new Set();
+    const soundCache = new Map();
 
-    // 한글 중성(모음) 21개에 대응하는 포먼트 필터 주파수 (아/이/우/에/오 음색 구분)
-    const VOWEL_FORMANTS = [
-      1150, // ㅏ
-      1550, // ㅐ
-      1300, // ㅑ
-      1650, // ㅒ
-      950,  // ㅓ
-      1700, // ㅔ
-      1100, // ㅕ
-      1800, // ㅖ
-      820,  // ㅗ
-      1050, // ㅘ
-      1400, // ㅙ
-      1350, // ㅚ
-      900,  // ㅛ
-      720,  // ㅜ
-      920,  // ㅝ
-      1450, // ㅞ
-      1500, // ㅟ
-      850,  // ㅠ
-      1250, // ㅡ
-      1600, // ㅢ
-      2150  // ㅣ
+    // 초성 19개 -> 대응 알파벳 샘플 (ㅇ은 무음이므로 null 처리해 모음 사용)
+    const CHO_MAP = [
+      "g", "k", "n", "d", "t", "r", "m", "b", "p",
+      "s", "s", null, "j", "j", "c", "k", "t", "p", "h"
     ];
+
+    // 중성 21개 -> 대표 모음 샘플
+    const JUNG_MAP = [
+      "a", "e", "y", "y", "u", "e", "y", "y", "o", "w",
+      "w", "w", "y", "u", "w", "w", "w", "y", "u", "i", "i"
+    ];
+
+    // 중성별 미세 피치 변화 (말투에 리듬감 부여)
+    const JUNG_PITCH = [
+      1.02, 1.05, 1.08, 1.08, 0.96, 1.05, 1.03, 1.07, 0.94, 1.0,
+      1.04, 1.02, 0.98, 0.91, 0.96, 1.02, 1.06, 0.95, 0.97, 1.04, 1.1
+    ];
+
+    // 한글 자모 단독 입력 (ㅋㅋ, ㅎㅎ, ㅠㅠ 등)
+    const JAMO_MAP = {
+      "ㄱ": "g", "ㄲ": "k", "ㄴ": "n", "ㄷ": "d", "ㄸ": "t",
+      "ㄹ": "r", "ㅁ": "m", "ㅂ": "b", "ㅃ": "p", "ㅅ": "s",
+      "ㅆ": "s", "ㅇ": "o", "ㅈ": "j", "ㅉ": "j", "ㅊ": "c",
+      "ㅋ": "k", "ㅌ": "t", "ㅍ": "p", "ㅎ": "h",
+      "ㅏ": "a", "ㅐ": "e", "ㅑ": "y", "ㅒ": "y", "ㅓ": "u",
+      "ㅔ": "e", "ㅕ": "y", "ㅖ": "y", "ㅗ": "o", "ㅛ": "y",
+      "ㅜ": "u", "ㅠ": "u", "ㅡ": "u", "ㅣ": "i"
+    };
 
     function ensureAudioContext() {
       if (!audioCtx) {
@@ -168,76 +178,230 @@
       playBtn.setAttribute("aria-label", playing ? "정지" : "재생");
     }
 
-    function getSyllableParams(char) {
-      const code = char.charCodeAt(0);
-      const basePitch = 430; // 귀여운 주민 톤 기본 피치 (Hz)
-
-      // 완성형 한글 (가 ~ 힣)
-      if (code >= 0xAC00 && code <= 0xD7A3) {
-        const offset = code - 0xAC00;
-        const cho = Math.floor(offset / 588);
-        const jung = Math.floor((offset % 588) / 28);
-        const jong = offset % 28;
-
-        const formant = VOWEL_FORMANTS[jung] || 1200;
-        const pitchOffset = ((cho % 7) - 3) * 18 + (jong > 0 ? -15 : 10);
-        return {
-          pitch: basePitch + pitchOffset,
-          formant
-        };
+    // MP3 앞부분의 미세한 무음(인코더 딜레이)을 찾아 시작 지점을 계산
+    function detectStartOffset(audioBuffer) {
+      const data = audioBuffer.getChannelData(0);
+      const threshold = 0.015;
+      const maxScan = Math.min(data.length, Math.floor(audioBuffer.sampleRate * 0.08));
+      for (let i = 0; i < maxScan; i++) {
+        if (Math.abs(data[i]) > threshold) {
+          return Math.max(0, (i / audioBuffer.sampleRate) - 0.004);
+        }
       }
+      return 0;
+    }
 
-      // 영문, 숫자, 한글 자모 등
-      const hash = (code * 37) % 11;
+    async function fetchAndDecode(url) {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const arrayBuffer = await res.arrayBuffer();
+      const buffer = await audioCtx.decodeAudioData(arrayBuffer);
       return {
-        pitch: basePitch + (hash - 5) * 20,
-        formant: 950 + (hash * 110)
+        buffer,
+        offset: detectStartOffset(buffer)
       };
     }
 
-    function playSyllable(char, inflection = "normal") {
-      if (!audioCtx) return;
-
-      const now = audioCtx.currentTime;
-      const duration = 0.068;
-      const { pitch, formant } = getSyllableParams(char);
-      const jitter = (Math.random() - 0.5) * 26;
-      const startFreq = pitch + jitter;
-
-      const osc = audioCtx.createOscillator();
-      const filter = audioCtx.createBiquadFilter();
-      const gain = audioCtx.createGain();
-
-      // 삼각파+톱니파 느낌의 보이스 소스로 톱니파를 필터링
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(startFreq, now);
-
-      if (inflection === "question") {
-        osc.frequency.exponentialRampToValueAtTime(startFreq * 1.38, now + duration);
-      } else if (inflection === "exclaim") {
-        osc.frequency.setValueAtTime(startFreq * 1.15, now);
-        osc.frequency.exponentialRampToValueAtTime(startFreq * 0.95, now + duration);
-      } else {
-        osc.frequency.exponentialRampToValueAtTime(startFreq * 1.07, now + duration * 0.45);
-        osc.frequency.exponentialRampToValueAtTime(startFreq * 0.94, now + duration);
+    async function loadSound(name) {
+      if (soundCache.has(name)) {
+        return soundCache.get(name);
       }
 
-      // 모음 음색을 흉내 내는 밴드패스 필터
-      filter.type = "bandpass";
-      filter.frequency.setValueAtTime(formant, now);
-      filter.Q.setValueAtTime(2.8, now);
+      const promise = (async () => {
+        try {
+          let loaded = await fetchAndDecode(`./sounds/${name}.mp3`);
+          // 혹시 0.ogg.mp3 그대로 올려두셨을 경우를 대비한 예비 안전장치
+          if (!loaded && name === "0") {
+            loaded = await fetchAndDecode(`./sounds/0.ogg.mp3`);
+          }
+          return loaded;
+        } catch {
+          return null;
+        }
+      })();
 
-      // 짧고 통통 튀는 엔벨로프
+      soundCache.set(name, promise);
+      return promise;
+    }
+
+    // 입력 텍스트를 재생할 토큰(소리 + 피치 + 간격) 목록으로 변환
+    function tokenizeText(text) {
+      const chars = Array.from(text);
+      const tokens = [];
+
+      for (let i = 0; i < chars.length; i++) {
+        const ch = chars[i];
+        const next = chars[i + 1] || "";
+
+        if (/\s/.test(ch)) {
+          tokens.push({ type: "pause", delay: 75 });
+          continue;
+        }
+
+        if (/[,.…·]/.test(ch)) {
+          tokens.push({ type: "pause", delay: 150 });
+          continue;
+        }
+
+        // 느낌표 처리: '!!' 이상이면 gwah, 단독 '!'면 exclamation
+        if (ch === "!") {
+          if (next === "!") {
+            while (chars[i + 1] === "!") i++;
+            tokens.push({
+              type: "sound",
+              name: "gwah",
+              rate: 1.0,
+              full: true,
+              delay: 260
+            });
+          } else {
+            tokens.push({
+              type: "sound",
+              name: "exclamation",
+              rate: 1.02,
+              full: true,
+              delay: 210
+            });
+          }
+          continue;
+        }
+
+        // 물음표 처리: 문장 끝이나 공백 앞이면 deska, 연속이면 question
+        if (ch === "?") {
+          const isEnd = !next || /\s/.test(next);
+          if (next === "?") {
+            while (chars[i + 1] === "?") i++;
+            tokens.push({
+              type: "sound",
+              name: "question",
+              rate: 1.02,
+              full: true,
+              delay: 220
+            });
+          } else {
+            tokens.push({
+              type: "sound",
+              name: isEnd ? "deska" : "question",
+              rate: 1.0,
+              full: true,
+              delay: isEnd ? 280 : 210
+            });
+          }
+          continue;
+        }
+
+        // 물결표 처리
+        if (ch === "~") {
+          while (chars[i + 1] === "~") i++;
+          tokens.push({
+            type: "sound",
+            name: "tilde",
+            rate: 1.0,
+            full: true,
+            delay: 220
+          });
+          continue;
+        }
+
+        const code = ch.charCodeAt(0);
+        const isBeforeQuestion = next === "?";
+        const isBeforeExclaim = next === "!";
+
+        // 완성형 한글 (가 ~ 힣)
+        if (code >= 0xAC00 && code <= 0xD7A3) {
+          const offset = code - 0xAC00;
+          const cho = Math.floor(offset / 588);
+          const jung = Math.floor((offset % 588) / 28);
+          const soundName = CHO_MAP[cho] || JUNG_MAP[jung];
+          let rate = JUNG_PITCH[jung] || 1.0;
+
+          if (isBeforeQuestion) rate *= 1.12;
+          else if (isBeforeExclaim) rate *= 1.07;
+
+          tokens.push({
+            type: "sound",
+            name: soundName,
+            rate,
+            full: false,
+            delay: 82
+          });
+          continue;
+        }
+
+        // 한글 단독 자모
+        if (JAMO_MAP[ch]) {
+          tokens.push({
+            type: "sound",
+            name: JAMO_MAP[ch],
+            rate: 1.04,
+            full: false,
+            delay: 78
+          });
+          continue;
+        }
+
+        // 영문 알파벳 및 숫자
+        const lower = ch.toLowerCase();
+        if (/^[a-z0-9]$/.test(lower)) {
+          let rate = 1.02;
+          if (isBeforeQuestion) rate *= 1.12;
+          else if (isBeforeExclaim) rate *= 1.07;
+
+          tokens.push({
+            type: "sound",
+            name: lower,
+            rate,
+            full: false,
+            delay: 76
+          });
+        }
+      }
+
+      return tokens;
+    }
+
+    function playBufferSample(sample, rate, full) {
+      if (!audioCtx || !sample) return;
+
+      const now = audioCtx.currentTime;
+      const source = audioCtx.createBufferSource();
+      const gain = audioCtx.createGain();
+
+      source.buffer = sample.buffer;
+      const jitter = full ? 1 : (0.96 + Math.random() * 0.08);
+      source.playbackRate.setValueAtTime(rate * jitter, now);
+
+      const playableDuration = Math.max(0.04, (sample.buffer.duration - sample.offset) / (rate * jitter));
+      const clipDuration = full ? playableDuration : Math.min(playableDuration, 0.135);
+
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.28, now + 0.01);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      gain.gain.linearRampToValueAtTime(0.9, now + 0.008);
 
-      osc.connect(filter);
-      filter.connect(gain);
+      if (!full) {
+        const fadeStart = Math.max(0.03, clipDuration - 0.028);
+        gain.gain.setValueAtTime(0.9, now + fadeStart);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + clipDuration);
+      }
+
+      source.connect(gain);
       gain.connect(audioCtx.destination);
 
-      osc.start(now);
-      osc.stop(now + duration + 0.015);
+      activeSources.add(source);
+      source.onended = () => activeSources.delete(source);
+
+      source.start(now, sample.offset);
+      if (!full) {
+        source.stop(now + clipDuration + 0.01);
+      }
+    }
+
+    function stopAllSources() {
+      for (const src of activeSources) {
+        try {
+          src.stop();
+        } catch {}
+      }
+      activeSources.clear();
     }
 
     function sleep(ms) {
@@ -246,39 +410,37 @@
 
     async function speakText(text) {
       const myToken = ++playbackToken;
+      const tokens = tokenizeText(text);
+      if (tokens.length === 0) return;
+
       setPlayingState(true);
+      playBtn.classList.add("loading");
 
-      const chars = Array.from(text);
+      // 재생에 필요한 파일만 먼저 한꺼번에 불러오기
+      const neededNames = [...new Set(tokens.filter((t) => t.type === "sound").map((t) => t.name))];
+      await Promise.all(neededNames.map((name) => loadSound(name)));
 
-      for (let i = 0; i < chars.length; i++) {
+      playBtn.classList.remove("loading");
+      if (myToken !== playbackToken) return;
+
+      for (const token of tokens) {
         if (myToken !== playbackToken) return;
 
-        const ch = chars[i];
-        const next = chars[i + 1] || "";
-
-        if (/\s/.test(ch)) {
-          await sleep(65);
+        if (token.type === "pause") {
+          await sleep(token.delay);
           continue;
         }
 
-        if (/[,.…~]/.test(ch)) {
-          await sleep(140);
-          continue;
+        const sample = await loadSound(token.name);
+        if (myToken !== playbackToken) return;
+
+        if (sample) {
+          playBufferSample(sample, token.rate, token.full);
         }
-
-        if (/[!?]/.test(ch)) {
-          await sleep(180);
-          continue;
-        }
-
-        let inflection = "normal";
-        if (next === "?") inflection = "question";
-        else if (next === "!") inflection = "exclaim";
-
-        playSyllable(ch, inflection);
-        await sleep(74);
+        await sleep(token.delay);
       }
 
+      await sleep(160);
       if (myToken === playbackToken) {
         setPlayingState(false);
       }
@@ -286,6 +448,8 @@
 
     function stopSpeaking() {
       playbackToken++;
+      stopAllSources();
+      playBtn.classList.remove("loading");
       setPlayingState(false);
     }
 
