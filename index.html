@@ -585,13 +585,16 @@
     }
 
     const FETCH_TIMEOUT_MS = 6000;
+    const AUDIO_RESUME_TIMEOUT_MS = 1000;
 
     let audioCtx = null;
+    let needsAudioRecreate = false;
+    let audioRecoveryPromise = null;
     let isPlaying = false;
     let playbackToken = 0;
     let leafToken = 0;
     const activeSources = new Set();
-    const soundCache = new Map();
+    const soundCacheByCtx = new WeakMap();
 
     // 한글 초성 19개 -> 대응 알파벳 샘플 (ㅇ은 무음이므로 null)
     const CHO_MAP = [
@@ -608,7 +611,7 @@
     // 한글 중성 21개 순서 (단독 호환 모음 21개와 1:1 대응)
     const JUNG_CHARS = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
 
-    // 한글 중성 21개 음색·블렌딩 명세 (블렌딩 A: 모음별 포먼트 보정 + 이중모음 글라이드)
+    // 한글 중성 21개 음색·블렌딩 명세 (블렌딩 A)
     const JUNG_SPECS = [
       { vowel: "a", pitch: 1.02, filterFreq: 1150, filterGain: 3.5 },                              // ㅏ
       { vowel: "e", pitch: 1.05, filterFreq: 1650, filterGain: 3.0 },                              // ㅐ
@@ -633,7 +636,6 @@
       { vowel: "i", pitch: 1.10, filterFreq: 2250, filterGain: 4.0 }                               // ㅣ
     ];
 
-    // 한글 단독 자음 매핑 (단독 모음 21종은 JUNG_CHARS / JUNG_SPECS에서 직접 조회)
     const JAMO_CONSONANT_MAP = {
       "ㄱ": "g", "ㄲ": "k", "ㄴ": "n", "ㄷ": "d", "ㄸ": "t",
       "ㄹ": "r", "ㅁ": "m", "ㅂ": "b", "ㅃ": "p", "ㅅ": "s",
@@ -660,9 +662,15 @@
     function showAudioError(reason) {
       if (reason === "unsupported") {
         showNotice("이 브라우저에서는 오디오를 지원하지 않아요.");
+      } else if (reason === "create_failed") {
+        showNotice("오디오를 시작하지 못했어요. 버튼을 다시 눌러 주세요.");
       } else {
-        showNotice("오디오를 시작하지 못했어요. 재생 버튼을 다시 눌러 주세요.");
+        showNotice("오디오가 중단됐어요. 버튼을 다시 눌러 주세요.");
       }
+    }
+
+    function showSoundLoadError() {
+      showNotice("음원을 불러오지 못했어요. 다시 시도해 주세요.");
     }
 
     function getPitch() {
@@ -744,6 +752,19 @@
       leafVisual.classList.add(big ? "hop-big" : "hop");
     }
 
+    function isContextUsable(ctx) {
+      return Boolean(ctx && ctx === audioCtx && ctx.state === "running");
+    }
+
+    function getContextSoundCache(ctx) {
+      let cache = soundCacheByCtx.get(ctx);
+      if (!cache) {
+        cache = new Map();
+        soundCacheByCtx.set(ctx, cache);
+      }
+      return cache;
+    }
+
     function unlockSilentBuffer(ctx) {
       try {
         const silent = ctx.createBuffer(1, 1, 22050);
@@ -754,61 +775,158 @@
       } catch {}
     }
 
-    // 작업서 2번: API 지원 확인, 생성/재개 예외 처리, running 상태일 때만 성공 반환
-    async function ensureAudioContext() {
+    function attachContextListeners(ctx) {
+      ctx.addEventListener("statechange", () => {
+        if (ctx === audioCtx && ctx.state === "running") {
+          needsAudioRecreate = false;
+        }
+      });
+    }
+
+    function waitForContextRunning(ctx, resumePromise, timeoutMs) {
+      return new Promise((resolve) => {
+        if (ctx.state === "running") {
+          resolve(true);
+          return;
+        }
+
+        let settled = false;
+        let timerId = null;
+
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          if (timerId !== null) clearTimeout(timerId);
+          ctx.removeEventListener("statechange", onStateChange);
+          resolve(ok);
+        };
+
+        const onStateChange = () => {
+          if (ctx !== audioCtx) {
+            finish(false);
+            return;
+          }
+          if (ctx.state === "running") {
+            finish(true);
+          } else if (ctx.state === "closed") {
+            finish(false);
+          }
+        };
+
+        ctx.addEventListener("statechange", onStateChange);
+
+        Promise.resolve(resumePromise).then(
+          () => {
+            if (ctx === audioCtx && ctx.state === "running") {
+              finish(true);
+            }
+          },
+          () => {
+            if (ctx !== audioCtx || ctx.state !== "running") {
+              finish(false);
+            }
+          }
+        );
+
+        timerId = setTimeout(() => {
+          finish(ctx === audioCtx && ctx.state === "running");
+        }, timeoutMs);
+      });
+    }
+
+    // 사용자 입력 경로에서 첫 비동기 대기 전에 동기적으로 엔진 생성·재개 시작
+    // 동시에 여러 요청이 들어와도 복구·재생성 흐름을 직렬화
+    function ensureAudioContext() {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass) {
-        return { ok: false, reason: "unsupported" };
+        return Promise.resolve({ ok: false, reason: "unsupported", ctx: null });
+      }
+
+      if (audioRecoveryPromise) {
+        if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") {
+          try {
+            audioCtx.resume().catch(() => {});
+            unlockSilentBuffer(audioCtx);
+          } catch {}
+        }
+        return audioRecoveryPromise;
+      }
+
+      // 이전 재개 실패로 재생성이 예약된 경우: 먼저 뒤늦은 회복 여부를 확인
+      if (needsAudioRecreate) {
+        if (audioCtx && audioCtx.state === "running") {
+          needsAudioRecreate = false;
+          unlockSilentBuffer(audioCtx);
+          return Promise.resolve({ ok: true, ctx: audioCtx });
+        }
+
+        // 여전히 멈춰 있다면 새 사용자 입력 초기에 동기적으로 엔진 교체
+        const oldCtx = audioCtx;
+        audioCtx = null;
+        needsAudioRecreate = false;
+        stopAllSources();
+        if (oldCtx && oldCtx.state !== "closed") {
+          try {
+            oldCtx.close().catch(() => {});
+          } catch {}
+        }
       }
 
       if (!audioCtx || audioCtx.state === "closed") {
         try {
           audioCtx = new AudioContextClass();
-          soundCache.clear();
+          attachContextListeners(audioCtx);
         } catch {
           audioCtx = null;
-          return { ok: false, reason: "create_failed" };
+          return Promise.resolve({ ok: false, reason: "create_failed", ctx: null });
         }
       }
 
-      if (audioCtx.state !== "running") {
+      const targetCtx = audioCtx;
+
+      if (targetCtx.state === "running") {
+        needsAudioRecreate = false;
+        unlockSilentBuffer(targetCtx);
+        return Promise.resolve({ ok: true, ctx: targetCtx });
+      }
+
+      // suspended / interrupted 상태: 사용자 입력 안에서 동기적으로 resume() 시작
+      let resumePromise;
+      try {
+        resumePromise = targetCtx.resume();
+        unlockSilentBuffer(targetCtx);
+      } catch {
+        needsAudioRecreate = true;
+        return Promise.resolve({ ok: false, reason: "resume_failed", ctx: null });
+      }
+
+      const recovery = (async () => {
         try {
-          const resumePromise = audioCtx.resume();
-          unlockSilentBuffer(audioCtx);
-          await Promise.race([
+          const started = await waitForContextRunning(
+            targetCtx,
             resumePromise,
-            new Promise((resolve) => setTimeout(resolve, 400))
-          ]);
-        } catch {}
-      } else {
-        unlockSilentBuffer(audioCtx);
-      }
+            AUDIO_RESUME_TIMEOUT_MS
+          );
 
-      // iOS 백그라운드 복귀 후 엔진이 굳은 경우 1회 재생성 재시도
-      if (audioCtx && audioCtx.state !== "running") {
-        try {
-          audioCtx.close().catch(() => {});
-        } catch {}
-        try {
-          audioCtx = new AudioContextClass();
-          soundCache.clear();
-          const retryPromise = audioCtx.resume();
-          unlockSilentBuffer(audioCtx);
-          await Promise.race([
-            retryPromise,
-            new Promise((resolve) => setTimeout(resolve, 400))
-          ]);
-        } catch {
-          audioCtx = null;
-          return { ok: false, reason: "resume_failed" };
+          if (started && targetCtx === audioCtx && targetCtx.state === "running") {
+            needsAudioRecreate = false;
+            return { ok: true, ctx: targetCtx };
+          }
+
+          if (targetCtx === audioCtx) {
+            needsAudioRecreate = targetCtx.state !== "running";
+          }
+          const reason = targetCtx.state === "interrupted" ? "interrupted" : "resume_failed";
+          return { ok: false, reason, ctx: null };
+        } finally {
+          if (audioRecoveryPromise === recovery) {
+            audioRecoveryPromise = null;
+          }
         }
-      }
+      })();
 
-      if (audioCtx && audioCtx.state === "running") {
-        return { ok: true };
-      }
-
-      return { ok: false, reason: "not_running" };
+      audioRecoveryPromise = recovery;
+      return recovery;
     }
 
     function setPlayingState(playing) {
@@ -833,57 +951,74 @@
       return 0;
     }
 
-    // 작업서 5번: 개별 요청 타임아웃(AbortController) 및 타이머 정리
+    // 개별 요청 타임아웃(AbortController) + 파일 오류와 엔진 종료를 구분해 반환
     async function fetchAndDecode(url, targetCtx) {
       const controller = new AbortController();
       const timerId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
       try {
         const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) return null;
+        if (!res.ok) {
+          return { ok: false, reason: "load_error" };
+        }
         const arrayBuffer = await res.arrayBuffer();
-        if (!targetCtx || targetCtx.state === "closed") return null;
-        const buffer = await targetCtx.decodeAudioData(arrayBuffer);
-        return {
-          buffer,
-          offset: detectStartOffset(buffer)
-        };
+        if (!targetCtx || targetCtx.state === "closed" || targetCtx !== audioCtx) {
+          return { ok: false, reason: "context_closed" };
+        }
+        try {
+          const buffer = await targetCtx.decodeAudioData(arrayBuffer);
+          return {
+            ok: true,
+            sample: {
+              buffer,
+              offset: detectStartOffset(buffer)
+            }
+          };
+        } catch {
+          if (!targetCtx || targetCtx.state === "closed" || targetCtx !== audioCtx) {
+            return { ok: false, reason: "context_closed" };
+          }
+          return { ok: false, reason: "load_error" };
+        }
       } catch {
-        return null;
+        return { ok: false, reason: "load_error" };
       } finally {
         clearTimeout(timerId);
       }
     }
 
-    // 작업서 1번: 진행 중 요청 공유 + 성공 재사용 + 실패 시 동일 Promise 항목만 캐시 삭제
-    function loadSound(name) {
-      if (soundCache.has(name)) {
-        return soundCache.get(name);
+    // AudioContext별 캐시 공유 + 실패 시 해당 Promise만 삭제해 다음 재생에서 재시도
+    function loadSound(name, targetCtx) {
+      if (!targetCtx || targetCtx.state === "closed" || targetCtx !== audioCtx) {
+        return Promise.resolve({ ok: false, reason: "context_closed" });
       }
 
-      const targetCtx = audioCtx;
+      const ctxCache = getContextSoundCache(targetCtx);
+      if (ctxCache.has(name)) {
+        return ctxCache.get(name);
+      }
+
       const promise = (async () => {
         try {
-          let loaded = await fetchAndDecode(`./sounds/${name}.mp3`, targetCtx);
-          if (!loaded && name === "0") {
-            loaded = await fetchAndDecode(`./sounds/0.ogg.mp3`, targetCtx);
+          let result = await fetchAndDecode(`./sounds/${name}.mp3`, targetCtx);
+          if (!result.ok && result.reason === "load_error" && name === "0") {
+            result = await fetchAndDecode(`./sounds/0.ogg.mp3`, targetCtx);
           }
-          if (!loaded) {
-            if (soundCache.get(name) === promise) {
-              soundCache.delete(name);
+          if (!result.ok) {
+            if (ctxCache.get(name) === promise) {
+              ctxCache.delete(name);
             }
-            return null;
           }
-          return loaded;
+          return result;
         } catch {
-          if (soundCache.get(name) === promise) {
-            soundCache.delete(name);
+          if (ctxCache.get(name) === promise) {
+            ctxCache.delete(name);
           }
-          return null;
+          return { ok: false, reason: "load_error" };
         }
       })();
 
-      soundCache.set(name, promise);
+      ctxCache.set(name, promise);
       return promise;
     }
 
@@ -895,7 +1030,6 @@
       const hasJong = jong > 0;
       const isSonorantJong = SONORANT_JONG.has(jong);
 
-      // 초성이 ㅇ이면 이중모음 글라이드(y/w/u)를 온셋으로 사용
       const onset = choSound || spec.glide || null;
       const isGlideOnset = !choSound && Boolean(spec.glide);
 
@@ -929,7 +1063,6 @@
       };
     }
 
-    // 영문 모음군 -> 대표 모음 샘플 및 음색
     function mapEnglishVowelCluster(cluster) {
       if (/^(oo|ue|ui)/.test(cluster)) {
         return { vowel: "u", pitch: 0.93, filterFreq: 420, filterGain: 3.5, lowpass: 1700 };
@@ -951,12 +1084,10 @@
       return { vowel: "u", pitch: 0.96, filterFreq: 720, filterGain: 3.5 };
     }
 
-    // 블렌딩 A: 영문 단어를 실제 발음 음절 단위로 압축해 토큰화
     function tokenizeEnglishSubword(rawSubword) {
       const lower = rawSubword.toLowerCase();
       const tokens = [];
 
-      // "aaa", "ooo" 같은 동일 모음 3회 이상 반복은 최대 3박자로 살려 표현
       if (/^([aeiouy])\1{2,}$/.test(lower)) {
         const count = Math.min(lower.length, 3);
         const mapped = mapEnglishVowelCluster(lower[0]);
@@ -984,7 +1115,6 @@
         return tokens;
       }
 
-      // 이중자음·묵음 철자 단순화
       let w = lower
         .replace(/^kn/, "n")
         .replace(/^wr/, "r")
@@ -999,7 +1129,6 @@
         .replace(/(.)gh/g, "$1")
         .replace(/([bcdfghjklmnpqrstvwxz])\1+/g, "$1");
 
-      // 단어 끝 "-le"(예: mumble)는 별도 음절로 분리, 그 외 묵음 끝 "e" 제거
       let hasSyllabicLe = false;
       if (w.length > 2 && /[bcdfghjklmnpqrstvwxz]le$/.test(w)) {
         hasSyllabicLe = true;
@@ -1008,7 +1137,6 @@
         w = w.slice(0, -1);
       }
 
-      // 모음군 위치 탐색
       const vowelMatches = [];
       const vowelRegex = /[aeiouy]+/g;
       let match;
@@ -1020,7 +1148,6 @@
         });
       }
 
-      // 모음이 전혀 없는 약어/의성어(예: hmm, kr) 처리
       if (vowelMatches.length === 0) {
         const limit = Math.min(w.length, 4);
         for (let i = 0; i < limit; i++) {
@@ -1056,7 +1183,6 @@
           } else if (bridge.length === 1) {
             onset = bridge[0];
           } else if (bridge.length >= 2) {
-            // 앞 자음은 이전 음절 받침으로 넘기고, 뒤 자음을 현재 음절 초성으로 사용
             if (tokens.length > 0) {
               tokens[tokens.length - 1].lengthScale = 0.92;
               tokens[tokens.length - 1].delay = 84;
@@ -1117,7 +1243,6 @@
     }
 
     function tokenizeEnglishWord(word, inflection) {
-      // camelCase(예: animaleseBox)는 경계를 나눠 각각 음절 압축
       const parts = word.replace(/([a-z])([A-Z])/g, "$1 $2").split(" ");
       const result = [];
       for (const part of parts) {
@@ -1129,7 +1254,6 @@
       return result;
     }
 
-    // 작업서 4번: NFC 정규화, 단독 겹모음 7종 포함 21개 중성 지원
     function tokenizeText(text) {
       const chars = Array.from(text.normalize("NFC"));
       const tokens = [];
@@ -1220,7 +1344,6 @@
           continue;
         }
 
-        // 영문 단어 묶음은 음절 압축 경로로 처리
         if (/^[A-Za-z]$/.test(ch)) {
           let end = i + 1;
           while (end < chars.length && /^[A-Za-z]$/.test(chars[end])) {
@@ -1242,7 +1365,6 @@
         if (next === "?") inflection = "question";
         else if (next === "!") inflection = "exclaim";
 
-        // 완성형 한글 (가 ~ 힣)
         if (code >= 0xAC00 && code <= 0xD7A3) {
           const offset = code - 0xAC00;
           const cho = Math.floor(offset / 588);
@@ -1252,7 +1374,6 @@
           continue;
         }
 
-        // 단독 호환 모음 21종 (ㅏ~ㅣ, ㅘ·ㅙ·ㅚ·ㅝ·ㅞ·ㅟ·ㅢ 포함)
         const jungIdx = JUNG_CHARS.indexOf(ch);
         if (jungIdx !== -1) {
           const token = makeHangulToken(11, jungIdx, 0, inflection);
@@ -1261,7 +1382,6 @@
           continue;
         }
 
-        // 단독 호환 자음 (ㅋㅋ, ㅎㅎ 등)
         if (JAMO_CONSONANT_MAP[ch]) {
           tokens.push({
             type: "sound",
@@ -1285,7 +1405,6 @@
           continue;
         }
 
-        // 숫자 0 ~ 9
         if (/^[0-9]$/.test(ch)) {
           tokens.push({
             type: "sound",
@@ -1312,37 +1431,37 @@
       return tokens;
     }
 
-    function connectVoiceChain(source, gain, token) {
+    function connectVoiceChain(ctx, source, gain, token) {
       let node = source;
 
       if (token.highpass) {
-        const hp = audioCtx.createBiquadFilter();
+        const hp = ctx.createBiquadFilter();
         hp.type = "highpass";
-        hp.frequency.setValueAtTime(token.highpass, audioCtx.currentTime);
+        hp.frequency.setValueAtTime(token.highpass, ctx.currentTime);
         node.connect(hp);
         node = hp;
       }
 
       if (token.lowpass) {
-        const lp = audioCtx.createBiquadFilter();
+        const lp = ctx.createBiquadFilter();
         lp.type = "lowpass";
-        lp.frequency.setValueAtTime(token.lowpass, audioCtx.currentTime);
+        lp.frequency.setValueAtTime(token.lowpass, ctx.currentTime);
         node.connect(lp);
         node = lp;
       }
 
       if (token.filterFreq && token.filterGain) {
-        const eq = audioCtx.createBiquadFilter();
+        const eq = ctx.createBiquadFilter();
         eq.type = "peaking";
-        eq.frequency.setValueAtTime(token.filterFreq, audioCtx.currentTime);
-        eq.Q.setValueAtTime(1.6, audioCtx.currentTime);
-        eq.gain.setValueAtTime(token.filterGain, audioCtx.currentTime);
+        eq.frequency.setValueAtTime(token.filterFreq, ctx.currentTime);
+        eq.Q.setValueAtTime(1.6, ctx.currentTime);
+        eq.gain.setValueAtTime(token.filterGain, ctx.currentTime);
         node.connect(eq);
         node = eq;
       }
 
       node.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(ctx.destination);
     }
 
     function trackSource(source) {
@@ -1350,109 +1469,128 @@
       source.onended = () => activeSources.delete(source);
     }
 
-    // 블렌딩 A 재생기: 초성 어택 + 중성 모음 크로스페이드 + 포먼트 필터
-    function playToken(token, onsetSample, vowelSample, userPitch, userSpeed) {
-      if (!audioCtx || audioCtx.state !== "running") return false;
-      if (!onsetSample && !vowelSample) return false;
+    // 재생 직전 엔진 상태를 재확인하고, 엔진 중단과 샘플 부재를 구분해 반환
+    function playToken(ctx, token, onsetSample, vowelSample, userPitch, userSpeed) {
+      if (!isContextUsable(ctx)) {
+        return { ok: false, reason: "audio_interrupted" };
+      }
+      if (!onsetSample && !vowelSample) {
+        return { ok: false, reason: "no_sample" };
+      }
 
-      const now = audioCtx.currentTime;
+      try {
+        const now = ctx.currentTime;
 
-      // 특수 효과음(?, !, !!, ~)은 원본 그대로 끝까지 재생
-      if (token.full && vowelSample) {
-        const source = audioCtx.createBufferSource();
-        const gain = audioCtx.createGain();
-        const effectivePitch = 1 + (userPitch - 1) * 0.7;
-        const rate = clamp(token.vowelRate * effectivePitch, 0.5, 2.2);
+        if (token.full && vowelSample) {
+          const source = ctx.createBufferSource();
+          const gain = ctx.createGain();
+          const effectivePitch = 1 + (userPitch - 1) * 0.7;
+          const rate = clamp(token.vowelRate * effectivePitch, 0.5, 2.2);
 
-        source.buffer = vowelSample.buffer;
-        source.playbackRate.setValueAtTime(rate, now);
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.linearRampToValueAtTime(0.92, now + 0.008);
+          source.buffer = vowelSample.buffer;
+          source.playbackRate.setValueAtTime(rate, now);
+          gain.gain.setValueAtTime(0.001, now);
+          gain.gain.linearRampToValueAtTime(0.92, now + 0.008);
 
-        source.connect(gain);
-        gain.connect(audioCtx.destination);
+          source.connect(gain);
+          gain.connect(ctx.destination);
+          trackSource(source);
+          source.start(now, vowelSample.offset);
+          return { ok: true };
+        }
+
+        const jitter = 0.97 + Math.random() * 0.06;
+        const hasBoth = Boolean(onsetSample && vowelSample);
+        const speedCurve = Math.pow(userSpeed, 0.42);
+        const lengthScale = token.lengthScale || 1.0;
+
+        let vowelStart = now;
+        if (hasBoth) {
+          const onsetSource = ctx.createBufferSource();
+          const onsetGainNode = ctx.createGain();
+          const onsetRate = clamp((token.onsetRate || 1.0) * userPitch * jitter, 0.5, 2.5);
+          const onsetPlayable = Math.max(
+            0.025,
+            (onsetSample.buffer.duration - onsetSample.offset) / onsetRate
+          );
+          const baseOnsetDur = token.isGlideOnset ? 0.038 : 0.044;
+          const onsetDur = Math.min(
+            onsetPlayable,
+            clamp(baseOnsetDur / Math.pow(userSpeed, 0.35), 0.024, 0.056)
+          );
+          const peakGain = token.onsetGain || 0.72;
+
+          onsetSource.buffer = onsetSample.buffer;
+          onsetSource.playbackRate.setValueAtTime(onsetRate, now);
+
+          onsetGainNode.gain.setValueAtTime(0.001, now);
+          onsetGainNode.gain.linearRampToValueAtTime(peakGain, now + 0.005);
+          onsetGainNode.gain.setValueAtTime(peakGain, now + Math.max(0.008, onsetDur * 0.42));
+          onsetGainNode.gain.exponentialRampToValueAtTime(0.001, now + onsetDur);
+
+          onsetSource.connect(onsetGainNode);
+          onsetGainNode.connect(ctx.destination);
+          trackSource(onsetSource);
+          onsetSource.start(now, onsetSample.offset);
+          onsetSource.stop(now + onsetDur + 0.008);
+
+          vowelStart = now + onsetDur * 0.44;
+        }
+
+        const primarySample = vowelSample || onsetSample;
+        const source = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        let baseRate = (token.vowelRate || 1.0) * userPitch * jitter;
+        if (token.inflection === "exclaim") baseRate *= 1.06;
+        const finalRate = clamp(baseRate, 0.45, 2.4);
+
+        const playable = Math.max(
+          0.04,
+          (primarySample.buffer.duration - primarySample.offset) / finalRate
+        );
+        const targetCap = (hasBoth ? 0.118 : 0.128) * lengthScale / speedCurve;
+        const clipDuration = Math.min(playable, clamp(targetCap, 0.055, 0.19));
+
+        source.buffer = primarySample.buffer;
+
+        if (token.pitchGlide === "w") {
+          source.playbackRate.setValueAtTime(clamp(finalRate * 0.88, 0.45, 2.4), vowelStart);
+          source.playbackRate.exponentialRampToValueAtTime(
+            finalRate,
+            vowelStart + Math.min(0.034, clipDuration * 0.45)
+          );
+        } else if (token.pitchGlide === "y") {
+          source.playbackRate.setValueAtTime(clamp(finalRate * 1.13, 0.45, 2.4), vowelStart);
+          source.playbackRate.exponentialRampToValueAtTime(
+            finalRate,
+            vowelStart + Math.min(0.03, clipDuration * 0.4)
+          );
+        } else {
+          source.playbackRate.setValueAtTime(finalRate, vowelStart);
+        }
+
+        if (token.inflection === "question") {
+          const riseEnd = vowelStart + clipDuration;
+          source.playbackRate.setValueAtTime(finalRate, vowelStart + clipDuration * 0.35);
+          source.playbackRate.exponentialRampToValueAtTime(clamp(finalRate * 1.18, 0.5, 2.5), riseEnd);
+        }
+
+        const attackTime = hasBoth ? 0.015 : 0.008;
+        const fadeStart = Math.max(attackTime + 0.012, clipDuration - 0.028);
+        gain.gain.setValueAtTime(0.001, vowelStart);
+        gain.gain.linearRampToValueAtTime(0.92, vowelStart + attackTime);
+        gain.gain.setValueAtTime(0.92, vowelStart + fadeStart);
+        gain.gain.exponentialRampToValueAtTime(0.001, vowelStart + clipDuration);
+
+        connectVoiceChain(ctx, source, gain, token);
         trackSource(source);
-        source.start(now, vowelSample.offset);
-        return true;
+        source.start(vowelStart, primarySample.offset);
+        source.stop(vowelStart + clipDuration + 0.012);
+
+        return { ok: true };
+      } catch {
+        return { ok: false, reason: "audio_interrupted" };
       }
-
-      const jitter = 0.97 + Math.random() * 0.06;
-      const hasBoth = Boolean(onsetSample && vowelSample);
-      const speedCurve = Math.pow(userSpeed, 0.42);
-      const lengthScale = token.lengthScale || 1.0;
-
-      // 1단계: 초성(또는 글라이드) 짧은 어택 레이어
-      let vowelStart = now;
-      if (hasBoth) {
-        const onsetSource = audioCtx.createBufferSource();
-        const onsetGainNode = audioCtx.createGain();
-        const onsetRate = clamp((token.onsetRate || 1.0) * userPitch * jitter, 0.5, 2.5);
-        const onsetPlayable = Math.max(0.025, (onsetSample.buffer.duration - onsetSample.offset) / onsetRate);
-        const baseOnsetDur = token.isGlideOnset ? 0.038 : 0.044;
-        const onsetDur = Math.min(onsetPlayable, clamp(baseOnsetDur / Math.pow(userSpeed, 0.35), 0.024, 0.056));
-        const peakGain = token.onsetGain || 0.72;
-
-        onsetSource.buffer = onsetSample.buffer;
-        onsetSource.playbackRate.setValueAtTime(onsetRate, now);
-
-        onsetGainNode.gain.setValueAtTime(0.001, now);
-        onsetGainNode.gain.linearRampToValueAtTime(peakGain, now + 0.005);
-        onsetGainNode.gain.setValueAtTime(peakGain, now + Math.max(0.008, onsetDur * 0.42));
-        onsetGainNode.gain.exponentialRampToValueAtTime(0.001, now + onsetDur);
-
-        onsetSource.connect(onsetGainNode);
-        onsetGainNode.connect(audioCtx.destination);
-        trackSource(onsetSource);
-        onsetSource.start(now, onsetSample.offset);
-        onsetSource.stop(now + onsetDur + 0.008);
-
-        // 초성 꼬리와 모음 머리가 자연스럽게 겹치도록 크로스페이드 시점 지정
-        vowelStart = now + onsetDur * 0.44;
-      }
-
-      // 2단계: 모음 핵(또는 일부 음원 실패 시 살아남은 단일 샘플) 레이어
-      const primarySample = vowelSample || onsetSample;
-      const source = audioCtx.createBufferSource();
-      const gain = audioCtx.createGain();
-      let baseRate = (token.vowelRate || 1.0) * userPitch * jitter;
-      if (token.inflection === "exclaim") baseRate *= 1.06;
-      const finalRate = clamp(baseRate, 0.45, 2.4);
-
-      const playable = Math.max(0.04, (primarySample.buffer.duration - primarySample.offset) / finalRate);
-      const targetCap = (hasBoth ? 0.118 : 0.128) * lengthScale / speedCurve;
-      const clipDuration = Math.min(playable, clamp(targetCap, 0.055, 0.19));
-
-      source.buffer = primarySample.buffer;
-
-      if (token.pitchGlide === "w") {
-        source.playbackRate.setValueAtTime(clamp(finalRate * 0.88, 0.45, 2.4), vowelStart);
-        source.playbackRate.exponentialRampToValueAtTime(finalRate, vowelStart + Math.min(0.034, clipDuration * 0.45));
-      } else if (token.pitchGlide === "y") {
-        source.playbackRate.setValueAtTime(clamp(finalRate * 1.13, 0.45, 2.4), vowelStart);
-        source.playbackRate.exponentialRampToValueAtTime(finalRate, vowelStart + Math.min(0.03, clipDuration * 0.4));
-      } else {
-        source.playbackRate.setValueAtTime(finalRate, vowelStart);
-      }
-
-      if (token.inflection === "question") {
-        const riseEnd = vowelStart + clipDuration;
-        source.playbackRate.setValueAtTime(finalRate, vowelStart + clipDuration * 0.35);
-        source.playbackRate.exponentialRampToValueAtTime(clamp(finalRate * 1.18, 0.5, 2.5), riseEnd);
-      }
-
-      const attackTime = hasBoth ? 0.015 : 0.008;
-      const fadeStart = Math.max(attackTime + 0.012, clipDuration - 0.028);
-      gain.gain.setValueAtTime(0.001, vowelStart);
-      gain.gain.linearRampToValueAtTime(0.92, vowelStart + attackTime);
-      gain.gain.setValueAtTime(0.92, vowelStart + fadeStart);
-      gain.gain.exponentialRampToValueAtTime(0.001, vowelStart + clipDuration);
-
-      connectVoiceChain(source, gain, token);
-      trackSource(source);
-      source.start(vowelStart, primarySample.offset);
-      source.stop(vowelStart + clipDuration + 0.012);
-
-      return true;
     }
 
     function stopAllSources() {
@@ -1472,20 +1610,22 @@
       const tokens = tokenizeText(text);
       const hasSound = tokens.some((t) => t.type === "sound");
 
-      // 작업서 4번: 이모지나 쉼표 등 소리 토큰이 하나도 없으면 안내 표시
       if (!hasSound) {
         showNotice("재생할 글자를 입력해 주세요.");
         textInput.focus();
         return;
       }
 
+      // 이전 미리듣기·잔여 소리를 정리하고 첫 await 전에 동기적으로 오디오 복구 시작
+      leafToken++;
+      stopAllSources();
       const myToken = ++playbackToken;
       clearNotice();
       setPlayingState(true);
       playBtn.classList.add("loading");
 
-      const audioStatus = await ensureAudioContext();
-      // 작업서 6번: UI 상태 변경 전 항상 현재 요청인지 먼저 검사
+      const audioStatusPromise = ensureAudioContext();
+      const audioStatus = await audioStatusPromise;
       if (myToken !== playbackToken || document.hidden) return;
 
       if (!audioStatus.ok) {
@@ -1495,7 +1635,7 @@
         return;
       }
 
-      // 작업서 1·5번: 필요한 음원 요청을 병렬 시작하되 단일 재생 안에서 결과 공유
+      const targetCtx = audioStatus.ctx;
       const neededNamesSet = new Set();
       for (const token of tokens) {
         if (token.type !== "sound") continue;
@@ -1504,47 +1644,83 @@
       }
 
       const totalUnique = neededNamesSet.size;
-      const failedNames = new Set();
+      const failedLoadNames = new Set();
       const runSounds = new Map();
 
       for (const name of neededNamesSet) {
-        const p = loadSound(name).then((sample) => {
-          if (!sample) failedNames.add(name);
-          return sample;
+        const p = loadSound(name, targetCtx).then((result) => {
+          if (!result.ok && result.reason === "load_error") {
+            failedLoadNames.add(name);
+          }
+          return result;
         });
         runSounds.set(name, p);
       }
 
       let anyPlayed = false;
+      let audioInterrupted = false;
 
-      // 작업서 5번: 전체 음원 대기 없이 현재 글자 음원이 준비되는 대로 즉시 재생
       for (const token of tokens) {
         if (myToken !== playbackToken || document.hidden) return;
-        if (failedNames.size === totalUnique) break;
+        if (!isContextUsable(targetCtx)) {
+          audioInterrupted = true;
+          break;
+        }
+        if (failedLoadNames.size === totalUnique) break;
 
         if (token.type === "pause") {
           await sleep(Math.max(25, Math.round(token.delay / getSpeed())));
           continue;
         }
 
-        const onsetPromise = token.onset ? runSounds.get(token.onset) : Promise.resolve(null);
-        const vowelPromise = token.vowel ? runSounds.get(token.vowel) : Promise.resolve(null);
+        const onsetPromise = token.onset
+          ? runSounds.get(token.onset)
+          : Promise.resolve({ ok: true, sample: null });
+        const vowelPromise = token.vowel
+          ? runSounds.get(token.vowel)
+          : Promise.resolve({ ok: true, sample: null });
 
-        const [onsetSample, vowelSample] = await Promise.all([onsetPromise, vowelPromise]);
+        const [onsetRes, vowelRes] = await Promise.all([onsetPromise, vowelPromise]);
         if (myToken !== playbackToken || document.hidden) return;
+
+        // 음원 로딩 완료 직후 엔진 상태와 종료 여부를 재확인
+        if (
+          !isContextUsable(targetCtx) ||
+          onsetRes.reason === "context_closed" ||
+          vowelRes.reason === "context_closed"
+        ) {
+          audioInterrupted = true;
+          break;
+        }
 
         playBtn.classList.remove("loading");
 
+        const onsetSample = onsetRes.ok ? onsetRes.sample : null;
+        const vowelSample = vowelRes.ok ? vowelRes.sample : null;
+
         if (!onsetSample && !vowelSample) {
-          if (failedNames.size === totalUnique) break;
+          if (failedLoadNames.size === totalUnique) break;
           continue;
         }
 
-        const played = playToken(token, onsetSample, vowelSample, getPitch(), getSpeed());
-        if (played) {
-          anyPlayed = true;
-          triggerLeafHop(token.bigHop);
+        const playResult = playToken(
+          targetCtx,
+          token,
+          onsetSample,
+          vowelSample,
+          getPitch(),
+          getSpeed()
+        );
+        if (!playResult.ok) {
+          if (playResult.reason === "audio_interrupted") {
+            audioInterrupted = true;
+            break;
+          }
+          continue;
         }
+
+        anyPlayed = true;
+        triggerLeafHop(token.bigHop);
 
         await sleep(Math.max(28, Math.round(token.delay / getSpeed())));
       }
@@ -1552,10 +1728,21 @@
       if (myToken !== playbackToken) return;
       playBtn.classList.remove("loading");
 
-      // 작업서 1번: 모든 음원이 실패한 경우 즉시 복원 및 안내
+      if (document.hidden) {
+        setPlayingState(false);
+        return;
+      }
+
+      if (audioInterrupted) {
+        stopAllSources();
+        setPlayingState(false);
+        showAudioError("audio_interrupted");
+        return;
+      }
+
       if (!anyPlayed) {
         setPlayingState(false);
-        showNotice("음원을 불러오지 못했어요. 다시 시도해 주세요.");
+        showSoundLoadError();
         return;
       }
 
@@ -1566,15 +1753,19 @@
 
     function stopSpeaking() {
       playbackToken++;
+      leafToken++;
       stopAllSources();
       playBtn.classList.remove("loading");
       setPlayingState(false);
     }
 
     function handlePageHide() {
-      if (isPlaying) {
-        stopSpeaking();
-      }
+      playbackToken++;
+      leafToken++;
+      stopAllSources();
+      playBtn.classList.remove("loading");
+      setPlayingState(false);
+
       if (audioCtx && audioCtx.state === "running") {
         audioCtx.suspend().catch(() => {});
       }
@@ -1588,27 +1779,50 @@
 
     window.addEventListener("pagehide", handlePageHide);
 
-    // 작업서 2번: 잎사귀 미리듣기에도 동일한 오디오/음원 실패 복구 처리 적용
+    // BFCache 복원 시 자동 재생 없이 UI만 깨끗하게 정리
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted) {
+        playbackToken++;
+        leafToken++;
+        stopAllSources();
+        playBtn.classList.remove("loading");
+        setPlayingState(false);
+      }
+    });
+
+    // 잎사귀 미리듣기: 말하기와 동일한 동기적 오디오 복구 + 로딩 후 재확인 적용
     leafBtn.addEventListener("click", async () => {
+      if (isPlaying) {
+        stopSpeaking();
+      } else {
+        playbackToken++;
+      }
+
       const myLeaf = ++leafToken;
       clearNotice();
 
-      const audioStatus = await ensureAudioContext();
-      if (myLeaf !== leafToken) return;
+      const audioStatusPromise = ensureAudioContext();
+      const audioStatus = await audioStatusPromise;
+      if (myLeaf !== leafToken || document.hidden) return;
 
       if (!audioStatus.ok) {
-        if (isPlaying) stopSpeaking();
         showAudioError(audioStatus.reason);
         return;
       }
 
+      const targetCtx = audioStatus.ctx;
       const pick = CHIRP_SAMPLES[Math.floor(Math.random() * CHIRP_SAMPLES.length)];
       const isSpecial = pick === "deska" || pick === "gwah";
-      const sample = await loadSound(pick);
-      if (myLeaf !== leafToken) return;
+      const result = await loadSound(pick, targetCtx);
+      if (myLeaf !== leafToken || document.hidden) return;
 
-      if (!sample) {
-        showNotice("음원을 불러오지 못했어요. 다시 시도해 주세요.");
+      if (!isContextUsable(targetCtx) || result.reason === "context_closed") {
+        showAudioError("audio_interrupted");
+        return;
+      }
+
+      if (!result.ok || !result.sample) {
+        showSoundLoadError();
         return;
       }
 
@@ -1631,9 +1845,22 @@
         lengthScale: 1.0
       };
 
-      if (playToken(previewToken, null, sample, getPitch(), getSpeed())) {
-        triggerLeafHop(isSpecial);
+      const playResult = playToken(
+        targetCtx,
+        previewToken,
+        null,
+        result.sample,
+        getPitch(),
+        getSpeed()
+      );
+      if (!playResult.ok) {
+        if (playResult.reason === "audio_interrupted") {
+          showAudioError("audio_interrupted");
+        }
+        return;
       }
+
+      triggerLeafHop(isSpecial);
     });
 
     playBtn.addEventListener("click", () => {
@@ -1652,7 +1879,6 @@
       speakText(content);
     });
 
-    // 작업서 3번: 한글 IME 조합 중 Enter가 재생/정지를 건드리지 않도록 보호
     textInput.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter" && !e.shiftKey) {
