@@ -20,9 +20,7 @@
       --green-soft: #d9ecd5;
       --amber: #f4be49;
       --amber-dark: #9c6c13;
-      --notice-bg: #fff4e5;
-      --notice-border: #e7c08e;
-      --notice-ink: #7a4612;
+      --error: #b44a3a;
     }
 
     * {
@@ -55,7 +53,7 @@
       background: var(--card);
       border: 2.5px solid var(--line);
       border-radius: 28px;
-      padding: 22px 20px 20px;
+      padding: 22px 20px 18px;
       box-shadow: 0 10px 0 rgba(35, 51, 36, 0.1), 0 18px 36px rgba(35, 51, 36, 0.08);
       display: flex;
       flex-direction: column;
@@ -75,8 +73,7 @@
       gap: 8px;
       font-size: 13px;
       font-weight: 800;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
+      letter-spacing: 0.06em;
       color: var(--ink);
     }
 
@@ -377,7 +374,7 @@
       letter-spacing: 0.02em;
       cursor: pointer;
       box-shadow: 0 4px 0 var(--green-dark);
-      transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.15s ease;
+      transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.15s ease, opacity 0.15s ease;
     }
 
     .play-btn:active {
@@ -410,20 +407,18 @@
     }
 
     .notice {
-      margin: -4px 0 0;
-      padding: 10px 12px;
-      border-radius: 12px;
-      background: var(--notice-bg);
-      border: 1.5px solid var(--notice-border);
-      color: var(--notice-ink);
-      font-size: 12.5px;
-      font-weight: 700;
-      line-height: 1.45;
+      min-height: 18px;
+      margin: -4px 2px 0;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.4;
       text-align: center;
+      color: var(--muted);
+      transition: opacity 0.15s ease;
     }
 
-    .notice[hidden] {
-      display: none;
+    .notice.error {
+      color: var(--error);
     }
   </style>
 </head>
@@ -551,7 +546,7 @@
       <span id="playLabel">말하기</span>
     </button>
 
-    <p id="noticeText" class="notice" role="status" aria-live="polite" hidden></p>
+    <p id="notice" class="notice" role="status" aria-live="polite"></p>
   </main>
 
   <script>
@@ -563,7 +558,7 @@
     const playLabel = document.getElementById("playLabel");
     const statusDot = document.getElementById("statusDot");
     const resetBtn = document.getElementById("resetBtn");
-    const noticeText = document.getElementById("noticeText");
+    const noticeEl = document.getElementById("notice");
 
     const leafBtn = document.getElementById("leafBtn");
     const leafVisual = document.getElementById("leafVisual");
@@ -584,56 +579,74 @@
       leafSvg.style.display = "block";
     }
 
-    const FETCH_TIMEOUT_MS = 6000;
+    const MAX_INPUT_LENGTH = 5000;
+    const SOUND_LOAD_TIMEOUT_MS = 6000;
     const AUDIO_RESUME_TIMEOUT_MS = 1000;
 
-    let audioCtx = null;
-    let needsAudioRecreate = false;
-    let audioRecoveryPromise = null;
-    let isPlaying = false;
-    let playbackToken = 0;
-    let leafToken = 0;
-    const activeSources = new Set();
-    const soundCacheByCtx = new WeakMap();
+    const STORAGE_KEYS = {
+      pitch: "animaleseBox_pitch",
+      speed: "animaleseBox_speed"
+    };
 
-    // 한글 초성 19개 -> 대응 알파벳 샘플 (ㅇ은 무음이므로 null)
+    const MESSAGES = {
+      empty: "재생할 글자를 입력해 주세요.",
+      tooLong: `입력은 최대 ${MAX_INPUT_LENGTH.toLocaleString("ko-KR")}자까지 재생할 수 있어요. 글자를 줄인 뒤 다시 눌러 주세요.`,
+      audioUnsupported: "이 브라우저는 오디오 재생을 지원하지 않아요.",
+      audioInterrupted: "오디오가 중단됐어요. 버튼을 다시 눌러 주세요.",
+      loadError: "음원을 불러오지 못했어요. 다시 시도해 주세요.",
+      playbackError: "소리를 재생하지 못했어요. 다시 시도해 주세요.",
+      tokenizeError: "텍스트를 처리하지 못했어요. 내용을 줄이거나 수정해 다시 시도해 주세요."
+    };
+
+    // 한글 발음 밸런스 튜닝 (이전 단일 샘플 옹알이와 직전 블렌딩 A의 중간 지점)
+    const HANGUL_BLEND_TUNING = {
+      onsetGain: 0.86,
+      vowelMixGain: 0.54,
+      soloVowelGain: 0.90,
+      onsetDurationSec: 0.068,
+      vowelStartDelaySec: 0.016,
+      vowelDurationSec: 0.098,
+      filterGainScale: 0.55,
+      baseDelayMs: 84,
+      sonorantCodaExtraMs: 8,
+      obstruentCodaExtraMs: 4,
+      tensePitchBoost: 1.02,
+      aspiratedPitchBoost: 1.03
+    };
+
+    // 초성 19개 (ㅇ은 무음이므로 null)
     const CHO_MAP = [
       "g", "k", "n", "d", "t", "r", "m", "b", "p",
       "s", "s", null, "j", "j", "c", "k", "t", "p", "h"
     ];
 
-    // 된소리·거센소리 인덱스 (어택과 피치를 살짝 강조)
-    const STRONG_CHO = new Set([1, 4, 8, 10, 13, 14, 15, 16, 17]);
+    const TENSE_CHO_SET = new Set([1, 4, 8, 10, 13]);     // ㄲ, ㄸ, ㅃ, ㅆ, ㅉ
+    const ASPIRATED_CHO_SET = new Set([14, 15, 16, 17]); // ㅊ, ㅋ, ㅌ, ㅍ
+    const SONORANT_JONG_SET = new Set([4, 8, 16, 21]);   // ㄴ, ㄹ, ㅁ, ㅇ
 
-    // 울림소리 받침 인덱스 (ㄴ, ㄵ, ㄶ, ㄹ, ㄻ, ㅀ, ㅁ, ㅇ)
-    const SONORANT_JONG = new Set([4, 5, 6, 8, 10, 15, 16, 21]);
-
-    // 한글 중성 21개 순서 (단독 호환 모음 21개와 1:1 대응)
-    const JUNG_CHARS = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
-
-    // 한글 중성 21개 음색·블렌딩 명세 (블렌딩 A)
-    const JUNG_SPECS = [
-      { vowel: "a", pitch: 1.02, filterFreq: 1150, filterGain: 3.5 },                              // ㅏ
-      { vowel: "e", pitch: 1.05, filterFreq: 1650, filterGain: 3.0 },                              // ㅐ
-      { glide: "y", vowel: "a", pitch: 1.07, filterFreq: 1250, filterGain: 3.5 },                  // ㅑ
-      { glide: "y", vowel: "e", pitch: 1.08, filterFreq: 1750, filterGain: 3.0 },                  // ㅒ
-      { vowel: "u", pitch: 0.99, filterFreq: 700,  filterGain: 4.5 },                              // ㅓ
-      { vowel: "e", pitch: 1.04, filterFreq: 1850, filterGain: 3.5 },                              // ㅔ
-      { glide: "y", vowel: "u", pitch: 1.04, filterFreq: 760,  filterGain: 4.0 },                  // ㅕ
-      { glide: "y", vowel: "e", pitch: 1.07, filterFreq: 1900, filterGain: 3.5 },                  // ㅖ
-      { vowel: "o", pitch: 0.95, filterFreq: 520,  filterGain: 4.0, lowpass: 2100 },               // ㅗ
-      { glide: "w", vowel: "a", pitch: 1.00, filterFreq: 1050, filterGain: 3.0 },                  // ㅘ
-      { glide: "w", vowel: "e", pitch: 1.04, filterFreq: 1550, filterGain: 3.0 },                  // ㅙ
-      { glide: "w", vowel: "e", pitch: 1.02, filterFreq: 1450, filterGain: 2.5 },                  // ㅚ
-      { glide: "y", vowel: "o", pitch: 1.01, filterFreq: 580,  filterGain: 3.5, lowpass: 2200 },   // ㅛ
-      { vowel: "u", pitch: 0.91, filterFreq: 380,  filterGain: 4.5, lowpass: 1550 },               // ㅜ
-      { glide: "w", vowel: "u", pitch: 0.96, filterFreq: 680,  filterGain: 4.0 },                  // ㅝ
-      { glide: "w", vowel: "e", pitch: 1.03, filterFreq: 1700, filterGain: 3.0 },                  // ㅞ
-      { glide: "w", vowel: "i", pitch: 1.06, filterFreq: 2100, filterGain: 3.5 },                  // ㅟ
-      { glide: "y", vowel: "u", pitch: 0.97, filterFreq: 420,  filterGain: 4.0, lowpass: 1700 },   // ㅠ
-      { vowel: "u", pitch: 0.97, filterFreq: 1450, filterGain: 4.0, highpass: 240 },               // ㅡ
-      { glide: "u", vowel: "i", pitch: 1.05, filterFreq: 1950, filterGain: 3.5 },                  // ㅢ
-      { vowel: "i", pitch: 1.10, filterFreq: 2250, filterGain: 4.0 }                               // ㅣ
+    // 중성 21개 프로파일 (부드러운 피킹 EQ + 이중모음 미세 피치 글라이드)
+    const JUNG_PROFILES = [
+      { sample: "a", pitch: 1.02 },                                                               // ㅏ
+      { sample: "e", pitch: 1.05, filter: { freq: 1550, q: 1.2, gain: 2.5 } },                    // ㅐ
+      { sample: "a", pitch: 1.06, glideFrom: 1.15 },                                              // ㅑ
+      { sample: "e", pitch: 1.07, glideFrom: 1.15 },                                              // ㅒ
+      { sample: "u", pitch: 0.98, filter: { freq: 1050, q: 1.2, gain: 4.0 } },                    // ㅓ
+      { sample: "e", pitch: 1.04, filter: { freq: 1700, q: 1.3, gain: 2.5 } },                    // ㅔ
+      { sample: "u", pitch: 1.02, glideFrom: 1.12, filter: { freq: 1120, q: 1.2, gain: 3.5 } },   // ㅕ
+      { sample: "e", pitch: 1.07, glideFrom: 1.14 },                                              // ㅖ
+      { sample: "o", pitch: 0.95, filter: { freq: 780, q: 1.2, gain: 3.0 } },                     // ㅗ
+      { sample: "a", pitch: 1.00, glideFrom: 0.90 },                                              // ㅘ
+      { sample: "e", pitch: 1.03, glideFrom: 0.92 },                                              // ㅙ
+      { sample: "e", pitch: 1.01, glideFrom: 0.94, filter: { freq: 1320, q: 1.2, gain: 2.5 } },   // ㅚ
+      { sample: "o", pitch: 0.99, glideFrom: 1.09 },                                              // ㅛ
+      { sample: "u", pitch: 0.92, filter: { freq: 620, q: 1.3, gain: 3.5 } },                     // ㅜ
+      { sample: "u", pitch: 0.97, glideFrom: 0.88, filter: { freq: 980, q: 1.2, gain: 3.0 } },    // ㅝ
+      { sample: "e", pitch: 1.02, glideFrom: 0.91 },                                              // ㅞ
+      { sample: "i", pitch: 1.06, glideFrom: 0.92 },                                              // ㅟ
+      { sample: "u", pitch: 0.96, glideFrom: 1.08, filter: { freq: 760, q: 1.2, gain: 2.5 } },    // ㅠ
+      { sample: "u", pitch: 1.00, filter: { freq: 1450, q: 1.35, gain: 4.0 } },                   // ㅡ
+      { sample: "i", pitch: 1.04, glideFrom: 0.95, filter: { freq: 1550, q: 1.2, gain: 2.5 } },   // ㅢ
+      { sample: "i", pitch: 1.09 }                                                                // ㅣ
     ];
 
     const JAMO_CONSONANT_MAP = {
@@ -643,34 +656,51 @@
       "ㅋ": "k", "ㅌ": "t", "ㅍ": "p", "ㅎ": "h"
     };
 
+    const JAMO_VOWEL_INDEX = {
+      "ㅏ": 0, "ㅐ": 1, "ㅑ": 2, "ㅒ": 3, "ㅓ": 4, "ㅔ": 5, "ㅕ": 6,
+      "ㅖ": 7, "ㅗ": 8, "ㅘ": 9, "ㅙ": 10, "ㅚ": 11, "ㅛ": 12, "ㅜ": 13,
+      "ㅝ": 14, "ㅞ": 15, "ㅟ": 16, "ㅠ": 17, "ㅡ": 18, "ㅢ": 19, "ㅣ": 20
+    };
+
     const CHIRP_SAMPLES = ["a", "e", "i", "o", "u", "m", "b", "p", "deska", "gwah"];
 
-    function clamp(val, min, max) {
-      return Math.max(min, Math.min(max, val));
+    let audioCtx = null;
+    let audioRecoveryPromise = null;
+    let audioRecoveryCtx = null;
+    let needsAudioRecreate = false;
+
+    let isPlaying = false;
+    let playbackToken = 0;
+    let leafToken = 0;
+
+    const activeSources = new Set();
+    const soundCacheByContext = new WeakMap();
+
+    function getAudioContextClass() {
+      return window.AudioContext || window.webkitAudioContext || null;
     }
 
-    function showNotice(message) {
-      noticeText.textContent = message;
-      noticeText.hidden = false;
+    function getContextState(ctx) {
+      return ctx ? String(ctx.state || "unknown") : "none";
     }
 
-    function clearNotice() {
-      noticeText.textContent = "";
-      noticeText.hidden = true;
+    function isContextUsable(ctx) {
+      return Boolean(ctx && ctx === audioCtx && ctx.state === "running");
     }
 
-    function showAudioError(reason) {
-      if (reason === "unsupported") {
-        showNotice("이 브라우저에서는 오디오를 지원하지 않아요.");
-      } else if (reason === "create_failed") {
-        showNotice("오디오를 시작하지 못했어요. 버튼을 다시 눌러 주세요.");
-      } else {
-        showNotice("오디오가 중단됐어요. 버튼을 다시 눌러 주세요.");
-      }
+    function getContextFailureReason(ctx) {
+      if (!ctx || ctx.state === "closed") return "context_closed";
+      return "audio_interrupted";
     }
 
-    function showSoundLoadError() {
-      showNotice("음원을 불러오지 못했어요. 다시 시도해 주세요.");
+    function logAudioDiagnostic(reason, stage, ctx) {
+      try {
+        console.warn("[animaleseBox audio]", {
+          reason,
+          stage,
+          contextState: getContextState(ctx)
+        });
+      } catch {}
     }
 
     function getPitch() {
@@ -692,15 +722,15 @@
 
     function saveSettings() {
       try {
-        localStorage.setItem("animaleseBox_pitch", pitchSlider.value);
-        localStorage.setItem("animaleseBox_speed", speedSlider.value);
+        localStorage.setItem(STORAGE_KEYS.pitch, pitchSlider.value);
+        localStorage.setItem(STORAGE_KEYS.speed, speedSlider.value);
       } catch {}
     }
 
     function loadSettings() {
       try {
-        const savedPitch = localStorage.getItem("animaleseBox_pitch");
-        const savedSpeed = localStorage.getItem("animaleseBox_speed");
+        const savedPitch = localStorage.getItem(STORAGE_KEYS.pitch);
+        const savedSpeed = localStorage.getItem(STORAGE_KEYS.speed);
         if (savedPitch) pitchSlider.value = savedPitch;
         if (savedSpeed) speedSlider.value = savedSpeed;
       } catch {}
@@ -708,225 +738,25 @@
       updateSliderVisual(speedSlider, speedValue);
     }
 
-    pitchSlider.addEventListener("input", () => {
-      updateSliderVisual(pitchSlider, pitchValue);
-      saveSettings();
-    });
-
-    speedSlider.addEventListener("input", () => {
-      updateSliderVisual(speedSlider, speedValue);
-      saveSettings();
-    });
-
-    resetBtn.addEventListener("click", () => {
-      pitchSlider.value = "1.00";
-      speedSlider.value = "1.00";
-      updateSliderVisual(pitchSlider, pitchValue);
-      updateSliderVisual(speedSlider, speedValue);
-      saveSettings();
-      clearNotice();
-      triggerLeafHop(false);
-    });
-
-    function updateClearButton() {
-      clearBtn.classList.toggle("visible", textInput.value.length > 0);
+    function showNotice(message, isError = false) {
+      noticeEl.textContent = message || "";
+      noticeEl.classList.toggle("error", Boolean(message && isError));
     }
 
-    textInput.addEventListener("input", () => {
-      updateClearButton();
-      clearNotice();
-    });
-
-    clearBtn.addEventListener("click", () => {
-      textInput.value = "";
-      updateClearButton();
-      clearNotice();
-      textInput.focus();
-    });
-
-    function triggerLeafHop(big = false) {
-      const tilt = (Math.random() > 0.5 ? 1 : -1) * (big ? 8 : 5);
-      leafVisual.style.setProperty("--tilt", `${tilt}deg`);
-      leafVisual.classList.remove("hop", "hop-big");
-      void leafVisual.offsetWidth;
-      leafVisual.classList.add(big ? "hop-big" : "hop");
+    function clearNotice() {
+      showNotice("", false);
     }
 
-    function isContextUsable(ctx) {
-      return Boolean(ctx && ctx === audioCtx && ctx.state === "running");
-    }
-
-    function getContextSoundCache(ctx) {
-      let cache = soundCacheByCtx.get(ctx);
-      if (!cache) {
-        cache = new Map();
-        soundCacheByCtx.set(ctx, cache);
+    function showFailureNotice(reason) {
+      if (reason === "audio_unsupported") {
+        showNotice(MESSAGES.audioUnsupported, true);
+      } else if (reason === "audio_interrupted" || reason === "context_closed") {
+        showNotice(MESSAGES.audioInterrupted, true);
+      } else if (reason === "playback_error") {
+        showNotice(MESSAGES.playbackError, true);
+      } else {
+        showNotice(MESSAGES.loadError, true);
       }
-      return cache;
-    }
-
-    function unlockSilentBuffer(ctx) {
-      try {
-        const silent = ctx.createBuffer(1, 1, 22050);
-        const src = ctx.createBufferSource();
-        src.buffer = silent;
-        src.connect(ctx.destination);
-        src.start(0);
-      } catch {}
-    }
-
-    function attachContextListeners(ctx) {
-      ctx.addEventListener("statechange", () => {
-        if (ctx === audioCtx && ctx.state === "running") {
-          needsAudioRecreate = false;
-        }
-      });
-    }
-
-    function waitForContextRunning(ctx, resumePromise, timeoutMs) {
-      return new Promise((resolve) => {
-        if (ctx.state === "running") {
-          resolve(true);
-          return;
-        }
-
-        let settled = false;
-        let timerId = null;
-
-        const finish = (ok) => {
-          if (settled) return;
-          settled = true;
-          if (timerId !== null) clearTimeout(timerId);
-          ctx.removeEventListener("statechange", onStateChange);
-          resolve(ok);
-        };
-
-        const onStateChange = () => {
-          if (ctx !== audioCtx) {
-            finish(false);
-            return;
-          }
-          if (ctx.state === "running") {
-            finish(true);
-          } else if (ctx.state === "closed") {
-            finish(false);
-          }
-        };
-
-        ctx.addEventListener("statechange", onStateChange);
-
-        Promise.resolve(resumePromise).then(
-          () => {
-            if (ctx === audioCtx && ctx.state === "running") {
-              finish(true);
-            }
-          },
-          () => {
-            if (ctx !== audioCtx || ctx.state !== "running") {
-              finish(false);
-            }
-          }
-        );
-
-        timerId = setTimeout(() => {
-          finish(ctx === audioCtx && ctx.state === "running");
-        }, timeoutMs);
-      });
-    }
-
-    // 사용자 입력 경로에서 첫 비동기 대기 전에 동기적으로 엔진 생성·재개 시작
-    // 동시에 여러 요청이 들어와도 복구·재생성 흐름을 직렬화
-    function ensureAudioContext() {
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContextClass) {
-        return Promise.resolve({ ok: false, reason: "unsupported", ctx: null });
-      }
-
-      if (audioRecoveryPromise) {
-        if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") {
-          try {
-            audioCtx.resume().catch(() => {});
-            unlockSilentBuffer(audioCtx);
-          } catch {}
-        }
-        return audioRecoveryPromise;
-      }
-
-      // 이전 재개 실패로 재생성이 예약된 경우: 먼저 뒤늦은 회복 여부를 확인
-      if (needsAudioRecreate) {
-        if (audioCtx && audioCtx.state === "running") {
-          needsAudioRecreate = false;
-          unlockSilentBuffer(audioCtx);
-          return Promise.resolve({ ok: true, ctx: audioCtx });
-        }
-
-        // 여전히 멈춰 있다면 새 사용자 입력 초기에 동기적으로 엔진 교체
-        const oldCtx = audioCtx;
-        audioCtx = null;
-        needsAudioRecreate = false;
-        stopAllSources();
-        if (oldCtx && oldCtx.state !== "closed") {
-          try {
-            oldCtx.close().catch(() => {});
-          } catch {}
-        }
-      }
-
-      if (!audioCtx || audioCtx.state === "closed") {
-        try {
-          audioCtx = new AudioContextClass();
-          attachContextListeners(audioCtx);
-        } catch {
-          audioCtx = null;
-          return Promise.resolve({ ok: false, reason: "create_failed", ctx: null });
-        }
-      }
-
-      const targetCtx = audioCtx;
-
-      if (targetCtx.state === "running") {
-        needsAudioRecreate = false;
-        unlockSilentBuffer(targetCtx);
-        return Promise.resolve({ ok: true, ctx: targetCtx });
-      }
-
-      // suspended / interrupted 상태: 사용자 입력 안에서 동기적으로 resume() 시작
-      let resumePromise;
-      try {
-        resumePromise = targetCtx.resume();
-        unlockSilentBuffer(targetCtx);
-      } catch {
-        needsAudioRecreate = true;
-        return Promise.resolve({ ok: false, reason: "resume_failed", ctx: null });
-      }
-
-      const recovery = (async () => {
-        try {
-          const started = await waitForContextRunning(
-            targetCtx,
-            resumePromise,
-            AUDIO_RESUME_TIMEOUT_MS
-          );
-
-          if (started && targetCtx === audioCtx && targetCtx.state === "running") {
-            needsAudioRecreate = false;
-            return { ok: true, ctx: targetCtx };
-          }
-
-          if (targetCtx === audioCtx) {
-            needsAudioRecreate = targetCtx.state !== "running";
-          }
-          const reason = targetCtx.state === "interrupted" ? "interrupted" : "resume_failed";
-          return { ok: false, reason, ctx: null };
-        } finally {
-          if (audioRecoveryPromise === recovery) {
-            audioRecoveryPromise = null;
-          }
-        }
-      })();
-
-      audioRecoveryPromise = recovery;
-      return recovery;
     }
 
     function setPlayingState(playing) {
@@ -939,34 +769,209 @@
       playBtn.setAttribute("aria-label", playing ? "정지" : "재생");
     }
 
-    function detectStartOffset(audioBuffer) {
-      const data = audioBuffer.getChannelData(0);
-      const threshold = 0.015;
-      const maxScan = Math.min(data.length, Math.floor(audioBuffer.sampleRate * 0.08));
-      for (let i = 0; i < maxScan; i++) {
-        if (Math.abs(data[i]) > threshold) {
-          return Math.max(0, (i / audioBuffer.sampleRate) - 0.004);
+    function setLoadingState(loading) {
+      playBtn.classList.toggle("loading", loading);
+    }
+
+    function updateClearButton() {
+      clearBtn.classList.toggle("visible", textInput.value.length > 0);
+    }
+
+    function triggerLeafHop(big = false) {
+      const tilt = (Math.random() > 0.5 ? 1 : -1) * (big ? 8 : 5);
+      leafVisual.style.setProperty("--tilt", `${tilt}deg`);
+      leafVisual.classList.remove("hop", "hop-big");
+      void leafVisual.offsetWidth;
+      leafVisual.classList.add(big ? "hop-big" : "hop");
+    }
+
+    function stopAllSources() {
+      for (const src of activeSources) {
+        try {
+          src.onended = null;
+          src.stop();
+        } catch {}
+        try {
+          src.disconnect();
+        } catch {}
+      }
+      activeSources.clear();
+    }
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    // 사용자 입력 초기에 동기적으로 AudioContext 생성 또는 resume 시작
+    function ensureAudioContextSync() {
+      const AudioContextClass = getAudioContextClass();
+      if (!AudioContextClass) {
+        return { ok: false, reason: "audio_unsupported", ctx: null, readyPromise: Promise.resolve({ ok: false, reason: "audio_unsupported" }) };
+      }
+
+      if (audioCtx && audioCtx.state === "running") {
+        needsAudioRecreate = false;
+        return { ok: true, ctx: audioCtx, readyPromise: Promise.resolve({ ok: true, ctx: audioCtx }) };
+      }
+
+      const mustCreate = !audioCtx || audioCtx.state === "closed" || needsAudioRecreate;
+
+      if (mustCreate) {
+        const prevCtx = audioCtx;
+        audioCtx = null;
+        audioRecoveryPromise = null;
+        audioRecoveryCtx = null;
+        needsAudioRecreate = false;
+
+        if (prevCtx && prevCtx.state !== "closed") {
+          try {
+            const closeResult = prevCtx.close();
+            if (closeResult && typeof closeResult.catch === "function") {
+              closeResult.catch(() => {});
+            }
+          } catch {}
+        }
+
+        try {
+          audioCtx = new AudioContextClass();
+        } catch {
+          needsAudioRecreate = true;
+          logAudioDiagnostic("audio_interrupted", "context_create", null);
+          return { ok: false, reason: "audio_interrupted", ctx: null, readyPromise: Promise.resolve({ ok: false, reason: "audio_interrupted" }) };
         }
       }
+
+      const targetCtx = audioCtx;
+      if (targetCtx.state === "running") {
+        return { ok: true, ctx: targetCtx, readyPromise: Promise.resolve({ ok: true, ctx: targetCtx }) };
+      }
+
+      if (audioRecoveryPromise && audioRecoveryCtx === targetCtx) {
+        return { ok: true, ctx: targetCtx, readyPromise: audioRecoveryPromise };
+      }
+
+      let rawResume;
+      try {
+        rawResume = Promise.resolve(targetCtx.resume());
+      } catch {
+        needsAudioRecreate = true;
+        logAudioDiagnostic("audio_interrupted", "context_resume_sync", targetCtx);
+        return { ok: false, reason: "audio_interrupted", ctx: targetCtx, readyPromise: Promise.resolve({ ok: false, reason: "audio_interrupted" }) };
+      }
+
+      rawResume.catch(() => {});
+
+      let timerId = null;
+      const recovery = Promise.race([
+        rawResume.then(
+          () => ({ settled: true, failed: false }),
+          () => ({ settled: true, failed: true })
+        ),
+        new Promise((resolve) => {
+          timerId = setTimeout(() => resolve({ settled: false, failed: true, timedOut: true }), AUDIO_RESUME_TIMEOUT_MS);
+        })
+      ]).then((outcome) => {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        if (audioRecoveryPromise === recovery) {
+          audioRecoveryPromise = null;
+          audioRecoveryCtx = null;
+        }
+        if (isContextUsable(targetCtx)) {
+          needsAudioRecreate = false;
+          return { ok: true, ctx: targetCtx };
+        }
+        if (targetCtx === audioCtx) {
+          needsAudioRecreate = true;
+        }
+        const reason = getContextFailureReason(targetCtx);
+        logAudioDiagnostic(reason, outcome.timedOut ? "context_resume_timeout" : "context_resume", targetCtx);
+        return { ok: false, reason };
+      });
+
+      audioRecoveryPromise = recovery;
+      audioRecoveryCtx = targetCtx;
+      return { ok: true, ctx: targetCtx, readyPromise: recovery };
+    }
+
+    function detectStartOffset(audioBuffer) {
+      try {
+        const data = audioBuffer.getChannelData(0);
+        const threshold = 0.015;
+        const maxScan = Math.min(data.length, Math.floor(audioBuffer.sampleRate * 0.08));
+        for (let i = 0; i < maxScan; i++) {
+          if (Math.abs(data[i]) > threshold) {
+            return Math.max(0, (i / audioBuffer.sampleRate) - 0.004);
+          }
+        }
+      } catch {}
       return 0;
     }
 
-    // 개별 요청 타임아웃(AbortController) + 파일 오류와 엔진 종료를 구분해 반환
-    async function fetchAndDecode(url, targetCtx) {
-      const controller = new AbortController();
-      const timerId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-      try {
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) {
-          return { ok: false, reason: "load_error" };
-        }
-        const arrayBuffer = await res.arrayBuffer();
-        if (!targetCtx || targetCtx.state === "closed" || targetCtx !== audioCtx) {
-          return { ok: false, reason: "context_closed" };
-        }
+    function decodeAudioBuffer(targetCtx, arrayBuffer) {
+      return new Promise((resolve, reject) => {
         try {
-          const buffer = await targetCtx.decodeAudioData(arrayBuffer);
+          const maybePromise = targetCtx.decodeAudioData(
+            arrayBuffer,
+            (decoded) => resolve(decoded),
+            (err) => reject(err || new Error("decode_failed"))
+          );
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(resolve, reject);
+          }
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+
+    // AB-2: fetch + arrayBuffer + decodeAudioData 전체에 단일 유한 타임아웃 적용
+    function fetchAndDecode(targetCtx, url, timeoutMs = SOUND_LOAD_TIMEOUT_MS) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      let timedOut = false;
+      let timerId = null;
+
+      const timeoutPromise = new Promise((resolve) => {
+        timerId = setTimeout(() => {
+          timedOut = true;
+          if (controller) {
+            try { controller.abort(); } catch {}
+          }
+          logAudioDiagnostic("load_timeout", "fetch_or_decode_timeout", targetCtx);
+          resolve({ ok: false, reason: "load_timeout", notFound: false });
+        }, timeoutMs);
+      });
+
+      const workPromise = (async () => {
+        try {
+          if (!targetCtx || targetCtx.state === "closed") {
+            return { ok: false, reason: "context_closed", notFound: false };
+          }
+
+          const fetchOptions = controller ? { signal: controller.signal } : undefined;
+          const res = await fetch(url, fetchOptions);
+          if (timedOut) return { ok: false, reason: "load_timeout", notFound: false };
+
+          if (!res.ok) {
+            return { ok: false, reason: "load_error", notFound: res.status === 404 };
+          }
+
+          const arrayBuffer = await res.arrayBuffer();
+          if (timedOut) return { ok: false, reason: "load_timeout", notFound: false };
+
+          if (!targetCtx || targetCtx.state === "closed") {
+            return { ok: false, reason: "context_closed", notFound: false };
+          }
+
+          const buffer = await decodeAudioBuffer(targetCtx, arrayBuffer);
+          if (timedOut) return { ok: false, reason: "load_timeout", notFound: false };
+
+          if (!buffer) {
+            return { ok: false, reason: "load_error", notFound: false };
+          }
+
           return {
             ok: true,
             sample: {
@@ -975,287 +980,241 @@
             }
           };
         } catch {
-          if (!targetCtx || targetCtx.state === "closed" || targetCtx !== audioCtx) {
-            return { ok: false, reason: "context_closed" };
+          if (timedOut) {
+            return { ok: false, reason: "load_timeout", notFound: false };
           }
-          return { ok: false, reason: "load_error" };
-        }
-      } catch {
-        return { ok: false, reason: "load_error" };
-      } finally {
-        clearTimeout(timerId);
-      }
-    }
-
-    // AudioContext별 캐시 공유 + 실패 시 해당 Promise만 삭제해 다음 재생에서 재시도
-    function loadSound(name, targetCtx) {
-      if (!targetCtx || targetCtx.state === "closed" || targetCtx !== audioCtx) {
-        return Promise.resolve({ ok: false, reason: "context_closed" });
-      }
-
-      const ctxCache = getContextSoundCache(targetCtx);
-      if (ctxCache.has(name)) {
-        return ctxCache.get(name);
-      }
-
-      const promise = (async () => {
-        try {
-          let result = await fetchAndDecode(`./sounds/${name}.mp3`, targetCtx);
-          if (!result.ok && result.reason === "load_error" && name === "0") {
-            result = await fetchAndDecode(`./sounds/0.ogg.mp3`, targetCtx);
+          if (!targetCtx || targetCtx.state === "closed") {
+            return { ok: false, reason: "context_closed", notFound: false };
           }
-          if (!result.ok) {
-            if (ctxCache.get(name) === promise) {
-              ctxCache.delete(name);
-            }
-          }
-          return result;
-        } catch {
-          if (ctxCache.get(name) === promise) {
-            ctxCache.delete(name);
-          }
-          return { ok: false, reason: "load_error" };
+          return { ok: false, reason: "load_error", notFound: false };
         }
       })();
 
-      ctxCache.set(name, promise);
+      workPromise.catch(() => {});
+
+      return Promise.race([workPromise, timeoutPromise]).finally(() => {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+      });
+    }
+
+    function getContextCache(targetCtx) {
+      let cache = soundCacheByContext.get(targetCtx);
+      if (!cache) {
+        cache = new Map();
+        soundCacheByContext.set(targetCtx, cache);
+      }
+      return cache;
+    }
+
+    function loadSound(targetCtx, name) {
+      if (!targetCtx || targetCtx.state === "closed") {
+        return Promise.resolve({ ok: false, reason: "context_closed" });
+      }
+
+      const cache = getContextCache(targetCtx);
+      if (cache.has(name)) {
+        return cache.get(name);
+      }
+
+      const promise = (async () => {
+        let result = await fetchAndDecode(targetCtx, `./sounds/${name}.mp3`, SOUND_LOAD_TIMEOUT_MS);
+
+        if (!result.ok && result.notFound && name === "0") {
+          result = await fetchAndDecode(targetCtx, `./sounds/0.ogg.mp3`, SOUND_LOAD_TIMEOUT_MS);
+        }
+
+        if (!result.ok) {
+          // 만료/실패한 동일 항목만 캐시에서 제거하여 다음 입력에서 재시도 가능
+          if (cache.get(name) === promise) {
+            cache.delete(name);
+          }
+        }
+        return result;
+      })();
+
+      cache.set(name, promise);
       return promise;
     }
 
-    // 한글 완성형 1음절 토큰 생성 (블렌딩 A)
-    function makeHangulToken(cho, jung, jong, inflection) {
-      const spec = JUNG_SPECS[jung] || JUNG_SPECS[0];
-      const choSound = CHO_MAP[cho];
-      const isStrong = STRONG_CHO.has(cho);
-      const hasJong = jong > 0;
-      const isSonorantJong = SONORANT_JONG.has(jong);
-
-      const onset = choSound || spec.glide || null;
-      const isGlideOnset = !choSound && Boolean(spec.glide);
-
-      let vowelRate = spec.pitch;
-      if (isStrong) vowelRate *= 1.035;
-      if (hasJong) vowelRate *= isSonorantJong ? 0.975 : 0.99;
-
-      let lengthScale = 1.0;
-      if (hasJong) {
-        lengthScale = isSonorantJong ? 1.08 : 0.86;
-      }
-
-      return {
-        type: "sound",
-        onset,
-        vowel: spec.vowel,
-        isGlideOnset,
-        onsetRate: isStrong ? 1.06 : 1.0,
-        onsetGain: isGlideOnset ? 0.64 : (isStrong ? 0.84 : 0.72),
-        vowelRate,
-        filterFreq: spec.filterFreq || null,
-        filterGain: spec.filterGain || 0,
-        lowpass: spec.lowpass || null,
-        highpass: spec.highpass || null,
-        pitchGlide: choSound && spec.glide ? spec.glide : null,
-        inflection,
-        full: false,
-        bigHop: false,
-        lengthScale,
-        delay: hasJong ? 92 : 86
-      };
+    function isAsciiLetter(code) {
+      return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
     }
 
-    function mapEnglishVowelCluster(cluster) {
-      if (/^(oo|ue|ui)/.test(cluster)) {
-        return { vowel: "u", pitch: 0.93, filterFreq: 420, filterGain: 3.5, lowpass: 1700 };
+    function isEnglishVowelChar(ch, idx, word) {
+      if (ch === "a" || ch === "e" || ch === "i" || ch === "o" || ch === "u") return true;
+      if (ch === "y") {
+        if (idx === 0 && word.length > 1) {
+          const next = word[1];
+          return !(next === "a" || next === "e" || next === "i" || next === "o" || next === "u");
+        }
+        return true;
       }
-      if (/^(ee|ea|ie)/.test(cluster)) {
-        return { vowel: "i", pitch: 1.09, filterFreq: 2200, filterGain: 3.5 };
-      }
-      if (/^(ai|ay|ei|ey)/.test(cluster)) {
-        return { vowel: "e", pitch: 1.05, filterFreq: 1750, filterGain: 3.0 };
-      }
-      if (/^(ou|ow|au|aw|oi|oy)/.test(cluster)) {
-        return { vowel: "o", pitch: 0.96, filterFreq: 560, filterGain: 3.5, lowpass: 2100 };
-      }
-      const first = cluster[0];
-      if (first === "a") return { vowel: "a", pitch: 1.02, filterFreq: 1150, filterGain: 3.0 };
-      if (first === "e") return { vowel: "e", pitch: 1.05, filterFreq: 1700, filterGain: 3.0 };
-      if (first === "i" || first === "y") return { vowel: "i", pitch: 1.08, filterFreq: 2150, filterGain: 3.5 };
-      if (first === "o") return { vowel: "o", pitch: 0.95, filterFreq: 540, filterGain: 3.5, lowpass: 2100 };
-      return { vowel: "u", pitch: 0.96, filterFreq: 720, filterGain: 3.5 };
+      return false;
     }
 
-    function tokenizeEnglishSubword(rawSubword) {
-      const lower = rawSubword.toLowerCase();
-      const tokens = [];
+    function mapEnglishConsonant(cluster) {
+      if (!cluster) return null;
+      if (cluster.startsWith("th")) return "t";
+      if (cluster.startsWith("sh")) return "s";
+      if (cluster.startsWith("ch")) return "c";
+      if (cluster.startsWith("ph")) return "f";
+      if (cluster.startsWith("wh")) return "w";
+      if (cluster.startsWith("qu")) return "k";
+      if (cluster.startsWith("ck")) return "k";
+      if (cluster.startsWith("ng")) return "n";
+      if (cluster.startsWith("gh")) return "g";
+      const ch = cluster[0];
+      if (ch === "x") return "z";
+      if (ch === "q") return "k";
+      return ch;
+    }
 
-      if (/^([aeiouy])\1{2,}$/.test(lower)) {
-        const count = Math.min(lower.length, 3);
-        const mapped = mapEnglishVowelCluster(lower[0]);
-        for (let i = 0; i < count; i++) {
-          tokens.push({
-            type: "sound",
-            onset: null,
-            vowel: mapped.vowel,
-            isGlideOnset: false,
-            onsetRate: 1.0,
-            onsetGain: 0.72,
-            vowelRate: mapped.pitch,
-            filterFreq: mapped.filterFreq || null,
-            filterGain: mapped.filterGain || 0,
-            lowpass: mapped.lowpass || null,
-            highpass: null,
-            pitchGlide: null,
-            inflection: "normal",
-            full: false,
-            bigHop: false,
-            lengthScale: 0.92,
-            delay: 78
-          });
+    function mapEnglishVowel(cluster) {
+      if (!cluster) return { sample: "a", pitch: 1.0 };
+      if (cluster.includes("ee") || cluster.includes("ea") || cluster.includes("i") || cluster.includes("y")) {
+        return { sample: "i", pitch: 1.06 };
+      }
+      if (cluster.includes("oo") || cluster.includes("u")) {
+        return { sample: "u", pitch: 0.94 };
+      }
+      if (cluster.includes("o")) {
+        return { sample: "o", pitch: 0.96 };
+      }
+      if (cluster.includes("e")) {
+        return { sample: "e", pitch: 1.04 };
+      }
+      return { sample: "a", pitch: 1.01 };
+    }
+
+    // AB-1: spread(push(...)) 없이 순차 push로 O(n) 영문 음절 압축
+    function appendEnglishTokens(outTokens, rawWord, isBeforeQuestion, isBeforeExclaim) {
+      let word = rawWord.toLowerCase();
+      if (!word) return;
+
+      // 단어 끝 묵음 e 정리 (예: make, time / 단, ee나 짧은 단어는 유지)
+      if (word.length > 2 && word.endsWith("e") && !word.endsWith("ee") && !word.endsWith("le")) {
+        let hasEarlierVowel = false;
+        for (let i = 0; i < word.length - 1; i++) {
+          if (isEnglishVowelChar(word[i], i, word)) {
+            hasEarlierVowel = true;
+            break;
+          }
         }
-        return tokens;
-      }
-
-      let w = lower
-        .replace(/^kn/, "n")
-        .replace(/^wr/, "r")
-        .replace(/ph/g, "f")
-        .replace(/ck/g, "k")
-        .replace(/qu/g, "k")
-        .replace(/th/g, "t")
-        .replace(/sh/g, "s")
-        .replace(/ch/g, "c")
-        .replace(/wh/g, "w")
-        .replace(/ng/g, "n")
-        .replace(/(.)gh/g, "$1")
-        .replace(/([bcdfghjklmnpqrstvwxz])\1+/g, "$1");
-
-      let hasSyllabicLe = false;
-      if (w.length > 2 && /[bcdfghjklmnpqrstvwxz]le$/.test(w)) {
-        hasSyllabicLe = true;
-        w = w.slice(0, -2);
-      } else if (w.length > 2 && w.endsWith("e") && /[aeiouy]/.test(w.slice(0, -1))) {
-        w = w.slice(0, -1);
-      }
-
-      const vowelMatches = [];
-      const vowelRegex = /[aeiouy]+/g;
-      let match;
-      while ((match = vowelRegex.exec(w)) !== null) {
-        vowelMatches.push({
-          text: match[0],
-          start: match.index,
-          end: match.index + match[0].length
-        });
-      }
-
-      if (vowelMatches.length === 0) {
-        const limit = Math.min(w.length, 4);
-        for (let i = 0; i < limit; i++) {
-          tokens.push({
-            type: "sound",
-            onset: null,
-            vowel: w[i],
-            isGlideOnset: false,
-            onsetRate: 1.0,
-            onsetGain: 0.72,
-            vowelRate: 1.02,
-            filterFreq: null,
-            filterGain: 0,
-            lowpass: null,
-            highpass: null,
-            pitchGlide: null,
-            inflection: "normal",
-            full: false,
-            bigHop: false,
-            lengthScale: 0.85,
-            delay: 76
-          });
+        if (hasEarlierVowel) {
+          word = word.slice(0, -1);
         }
-      } else {
-        for (let idx = 0; idx < vowelMatches.length; idx++) {
-          const vm = vowelMatches[idx];
-          const prevEnd = idx === 0 ? 0 : vowelMatches[idx - 1].end;
-          const bridge = w.slice(prevEnd, vm.start);
+      }
 
-          let onset = null;
-          if (idx === 0) {
-            if (bridge.length > 0) onset = bridge[0];
-          } else if (bridge.length === 1) {
-            onset = bridge[0];
-          } else if (bridge.length >= 2) {
-            if (tokens.length > 0) {
-              tokens[tokens.length - 1].lengthScale = 0.92;
-              tokens[tokens.length - 1].delay = 84;
+      const startLen = outTokens.length;
+      let idx = 0;
+      const len = word.length;
+
+      while (idx < len) {
+        const consStart = idx;
+        while (idx < len && !isEnglishVowelChar(word[idx], idx, word)) {
+          idx++;
+        }
+        const onsetCluster = word.slice(consStart, idx);
+
+        const vowelStart = idx;
+        while (idx < len && isEnglishVowelChar(word[idx], idx, word)) {
+          idx++;
+        }
+        const vowelCluster = word.slice(vowelStart, idx);
+
+        if (vowelCluster.length > 0) {
+          // 뒤에 모음이 더 없으면 남은 자음은 이 음절의 받침(coda)으로 흡수
+          let codaLen = 0;
+          if (idx < len) {
+            let look = idx;
+            while (look < len && !isEnglishVowelChar(word[look], look, word)) {
+              look++;
             }
-            onset = bridge[1];
+            if (look === len) {
+              codaLen = look - idx;
+              idx = look;
+            }
           }
 
-          const isLast = idx === vowelMatches.length - 1;
-          const trailingCoda = isLast ? w.slice(vm.end) : "";
-          const hasCoda = trailingCoda.length > 0;
-          const mapped = mapEnglishVowelCluster(vm.text);
+          const onsetSound = mapEnglishConsonant(onsetCluster);
+          const vowelInfo = mapEnglishVowel(vowelCluster);
+          const delay = 74 + (codaLen > 0 ? 8 : 0);
 
-          tokens.push({
-            type: "sound",
-            onset,
-            vowel: mapped.vowel,
-            isGlideOnset: false,
-            onsetRate: 1.02,
-            onsetGain: 0.74,
-            vowelRate: mapped.pitch,
-            filterFreq: mapped.filterFreq || null,
-            filterGain: mapped.filterGain || 0,
-            lowpass: mapped.lowpass || null,
-            highpass: null,
-            pitchGlide: null,
-            inflection: "normal",
-            full: false,
-            bigHop: false,
-            lengthScale: hasCoda ? 0.94 : 1.0,
-            delay: hasCoda ? 84 : 78
-          });
+          if (onsetSound) {
+            outTokens.push({
+              type: "sound",
+              mode: "blend",
+              name: onsetSound,
+              vowelName: vowelInfo.sample,
+              rate: vowelInfo.pitch,
+              onsetGain: 0.84,
+              vowelGain: 0.48,
+              onsetDurationSec: 0.060,
+              vowelStartDelaySec: 0.015,
+              vowelDurationSec: 0.088,
+              full: false,
+              bigHop: false,
+              delay
+            });
+          } else {
+            outTokens.push({
+              type: "sound",
+              mode: "single",
+              name: vowelInfo.sample,
+              rate: vowelInfo.pitch,
+              gain: 0.88,
+              full: false,
+              bigHop: false,
+              delay
+            });
+          }
+        } else if (onsetCluster.length > 0) {
+          // 모음이 전혀 없는 약어(예: btw, kr)는 중복을 정리해 짧게 읽음
+          let cIdx = 0;
+          while (cIdx < onsetCluster.length) {
+            const slice = onsetCluster.slice(cIdx, cIdx + 2);
+            const mapped = mapEnglishConsonant(slice);
+            if (
+              slice === "th" || slice === "sh" || slice === "ch" ||
+              slice === "ph" || slice === "wh" || slice === "ck" ||
+              slice === "ng" || slice === "gh" || slice === "qu"
+            ) {
+              cIdx += 2;
+            } else {
+              const ch = onsetCluster[cIdx];
+              while (cIdx < onsetCluster.length && onsetCluster[cIdx] === ch) {
+                cIdx++;
+              }
+            }
+            if (mapped) {
+              outTokens.push({
+                type: "sound",
+                mode: "single",
+                name: mapped,
+                rate: 1.02,
+                gain: 0.86,
+                full: false,
+                bigHop: false,
+                delay: 72
+              });
+            }
+          }
         }
       }
 
-      if (hasSyllabicLe) {
-        tokens.push({
-          type: "sound",
-          onset: "l",
-          vowel: "u",
-          isGlideOnset: false,
-          onsetRate: 1.0,
-          onsetGain: 0.68,
-          vowelRate: 0.96,
-          filterFreq: 1200,
-          filterGain: 2.5,
-          lowpass: null,
-          highpass: null,
-          pitchGlide: null,
-          inflection: "normal",
-          full: false,
-          bigHop: false,
-          lengthScale: 0.88,
-          delay: 78
-        });
+      if (outTokens.length > startLen) {
+        const lastToken = outTokens[outTokens.length - 1];
+        if (isBeforeQuestion) lastToken.rate *= 1.12;
+        else if (isBeforeExclaim) lastToken.rate *= 1.07;
       }
-
-      return tokens;
     }
 
-    function tokenizeEnglishWord(word, inflection) {
-      const parts = word.replace(/([a-z])([A-Z])/g, "$1 $2").split(" ");
-      const result = [];
-      for (const part of parts) {
-        result.push(...tokenizeEnglishSubword(part));
-      }
-      if (result.length > 0 && inflection !== "normal") {
-        result[result.length - 1].inflection = inflection;
-      }
-      return result;
-    }
-
-    function tokenizeText(text) {
-      const chars = Array.from(text.normalize("NFC"));
+    function tokenizeText(rawText) {
+      const normalized = typeof rawText === "string" ? rawText.normalize("NFC") : "";
+      const chars = Array.from(normalized);
       const tokens = [];
 
       for (let i = 0; i < chars.length; i++) {
@@ -1277,24 +1236,24 @@
             while (chars[i + 1] === "!") i++;
             tokens.push({
               type: "sound",
-              onset: null,
-              vowel: "gwah",
-              vowelRate: 1.0,
+              mode: "single",
+              name: "gwah",
+              rate: 1.0,
+              gain: 0.92,
               full: true,
               bigHop: true,
-              lengthScale: 1.0,
-              delay: 255
+              delay: 260
             });
           } else {
             tokens.push({
               type: "sound",
-              onset: null,
-              vowel: "exclamation",
-              vowelRate: 1.02,
+              mode: "single",
+              name: "exclamation",
+              rate: 1.02,
+              gain: 0.92,
               full: true,
               bigHop: true,
-              lengthScale: 1.0,
-              delay: 205
+              delay: 210
             });
           }
           continue;
@@ -1306,24 +1265,24 @@
             while (chars[i + 1] === "?") i++;
             tokens.push({
               type: "sound",
-              onset: null,
-              vowel: "question",
-              vowelRate: 1.02,
+              mode: "single",
+              name: "question",
+              rate: 1.02,
+              gain: 0.92,
               full: true,
               bigHop: true,
-              lengthScale: 1.0,
-              delay: 215
+              delay: 220
             });
           } else {
             tokens.push({
               type: "sound",
-              onset: null,
-              vowel: isEnd ? "deska" : "question",
-              vowelRate: 1.0,
+              mode: "single",
+              name: isEnd ? "deska" : "question",
+              rate: 1.0,
+              gain: 0.92,
               full: true,
               bigHop: true,
-              lengthScale: 1.0,
-              delay: isEnd ? 275 : 205
+              delay: isEnd ? 280 : 210
             });
           }
           continue;
@@ -1333,97 +1292,167 @@
           while (chars[i + 1] === "~") i++;
           tokens.push({
             type: "sound",
-            onset: null,
-            vowel: "tilde",
-            vowelRate: 1.0,
+            mode: "single",
+            name: "tilde",
+            rate: 1.0,
+            gain: 0.92,
             full: true,
             bigHop: true,
-            lengthScale: 1.0,
-            delay: 215
+            delay: 220
           });
           continue;
         }
 
-        if (/^[A-Za-z]$/.test(ch)) {
-          let end = i + 1;
-          while (end < chars.length && /^[A-Za-z]$/.test(chars[end])) {
-            end++;
-          }
-          const word = chars.slice(i, end).join("");
-          const afterWord = chars[end] || "";
-          let inflection = "normal";
-          if (afterWord === "?") inflection = "question";
-          else if (afterWord === "!") inflection = "exclaim";
+        const code = ch.charCodeAt(0);
 
-          tokens.push(...tokenizeEnglishWord(word, inflection));
-          i = end - 1;
+        // 영문 단어 묶음 처리 (AB-1: 순차 추가)
+        if (isAsciiLetter(code)) {
+          let word = ch;
+          while (i + 1 < chars.length && isAsciiLetter(chars[i + 1].charCodeAt(0))) {
+            i++;
+            word += chars[i];
+          }
+          const afterWord = chars[i + 1] || "";
+          appendEnglishTokens(tokens, word, afterWord === "?", afterWord === "!");
           continue;
         }
 
-        const code = ch.charCodeAt(0);
-        let inflection = "normal";
-        if (next === "?") inflection = "question";
-        else if (next === "!") inflection = "exclaim";
+        const isBeforeQuestion = next === "?";
+        const isBeforeExclaim = next === "!";
 
+        // 완성형 한글 (가 ~ 힣) — 밸런스 블렌딩
         if (code >= 0xAC00 && code <= 0xD7A3) {
           const offset = code - 0xAC00;
           const cho = Math.floor(offset / 588);
           const jung = Math.floor((offset % 588) / 28);
           const jong = offset % 28;
-          tokens.push(makeHangulToken(cho, jung, jong, inflection));
+
+          const choSound = CHO_MAP[cho];
+          const profile = JUNG_PROFILES[jung] || JUNG_PROFILES[0];
+          const isTense = TENSE_CHO_SET.has(cho);
+          const isAspirated = ASPIRATED_CHO_SET.has(cho);
+          const hasCoda = jong > 0;
+          const isSonorantCoda = hasCoda && SONORANT_JONG_SET.has(jong);
+
+          let rate = profile.pitch;
+          if (isTense) rate *= HANGUL_BLEND_TUNING.tensePitchBoost;
+          else if (isAspirated) rate *= HANGUL_BLEND_TUNING.aspiratedPitchBoost;
+          if (isBeforeQuestion) rate *= 1.12;
+          else if (isBeforeExclaim) rate *= 1.07;
+
+          const codaExtraMs = hasCoda
+            ? (isSonorantCoda ? HANGUL_BLEND_TUNING.sonorantCodaExtraMs : HANGUL_BLEND_TUNING.obstruentCodaExtraMs)
+            : 0;
+          const delay = HANGUL_BLEND_TUNING.baseDelayMs + codaExtraMs;
+
+          const scaledFilter = profile.filter
+            ? {
+                freq: profile.filter.freq,
+                q: profile.filter.q,
+                gain: profile.filter.gain * HANGUL_BLEND_TUNING.filterGainScale
+              }
+            : null;
+
+          if (!choSound) {
+            tokens.push({
+              type: "sound",
+              mode: "single",
+              name: profile.sample,
+              rate,
+              glideFrom: profile.glideFrom || null,
+              filter: scaledFilter,
+              gain: HANGUL_BLEND_TUNING.soloVowelGain,
+              durationScale: hasCoda ? (isSonorantCoda ? 1.06 : 0.92) : 1.0,
+              full: false,
+              bigHop: false,
+              delay
+            });
+          } else {
+            tokens.push({
+              type: "sound",
+              mode: "blend",
+              name: choSound,
+              vowelName: profile.sample,
+              rate,
+              glideFrom: profile.glideFrom || null,
+              filter: scaledFilter,
+              onsetGain: HANGUL_BLEND_TUNING.onsetGain * (isTense ? 1.04 : isAspirated ? 1.02 : 1.0),
+              vowelGain: HANGUL_BLEND_TUNING.vowelMixGain,
+              onsetDurationSec: HANGUL_BLEND_TUNING.onsetDurationSec,
+              vowelStartDelaySec: HANGUL_BLEND_TUNING.vowelStartDelaySec + (isAspirated ? 0.003 : isTense ? -0.002 : 0),
+              vowelDurationSec: HANGUL_BLEND_TUNING.vowelDurationSec * (hasCoda ? (isSonorantCoda ? 1.06 : 0.92) : 1.0),
+              full: false,
+              bigHop: false,
+              delay
+            });
+          }
           continue;
         }
 
-        const jungIdx = JUNG_CHARS.indexOf(ch);
-        if (jungIdx !== -1) {
-          const token = makeHangulToken(11, jungIdx, 0, inflection);
-          token.delay = 80;
-          tokens.push(token);
-          continue;
-        }
-
+        // 한글 단독 자음
         if (JAMO_CONSONANT_MAP[ch]) {
+          let rate = 1.03;
+          if (isBeforeQuestion) rate *= 1.12;
+          else if (isBeforeExclaim) rate *= 1.07;
+
           tokens.push({
             type: "sound",
-            onset: null,
-            vowel: JAMO_CONSONANT_MAP[ch],
-            isGlideOnset: false,
-            onsetRate: 1.0,
-            onsetGain: 0.72,
-            vowelRate: 1.04,
-            filterFreq: null,
-            filterGain: 0,
-            lowpass: null,
-            highpass: null,
-            pitchGlide: null,
-            inflection,
+            mode: "single",
+            name: JAMO_CONSONANT_MAP[ch],
+            rate,
+            gain: 0.88,
             full: false,
             bigHop: false,
-            lengthScale: 0.9,
             delay: 78
           });
           continue;
         }
 
-        if (/^[0-9]$/.test(ch)) {
+        // 한글 단독 모음 (단모음 + 겹모음 7종 포함)
+        if (Object.prototype.hasOwnProperty.call(JAMO_VOWEL_INDEX, ch)) {
+          const profile = JUNG_PROFILES[JAMO_VOWEL_INDEX[ch]];
+          let rate = profile.pitch;
+          if (isBeforeQuestion) rate *= 1.12;
+          else if (isBeforeExclaim) rate *= 1.07;
+
+          const scaledFilter = profile.filter
+            ? {
+                freq: profile.filter.freq,
+                q: profile.filter.q,
+                gain: profile.filter.gain * HANGUL_BLEND_TUNING.filterGainScale
+              }
+            : null;
+
           tokens.push({
             type: "sound",
-            onset: null,
-            vowel: ch,
-            isGlideOnset: false,
-            onsetRate: 1.0,
-            onsetGain: 0.72,
-            vowelRate: 1.02,
-            filterFreq: null,
-            filterGain: 0,
-            lowpass: null,
-            highpass: null,
-            pitchGlide: null,
-            inflection,
+            mode: "single",
+            name: profile.sample,
+            rate,
+            glideFrom: profile.glideFrom || null,
+            filter: scaledFilter,
+            gain: HANGUL_BLEND_TUNING.soloVowelGain,
             full: false,
             bigHop: false,
-            lengthScale: 0.95,
             delay: 80
+          });
+          continue;
+        }
+
+        // 숫자
+        if (code >= 48 && code <= 57) {
+          let rate = 1.02;
+          if (isBeforeQuestion) rate *= 1.12;
+          else if (isBeforeExclaim) rate *= 1.07;
+
+          tokens.push({
+            type: "sound",
+            mode: "single",
+            name: ch,
+            rate,
+            gain: 0.90,
+            full: false,
+            bigHop: false,
+            delay: 78
           });
         }
       }
@@ -1431,344 +1460,209 @@
       return tokens;
     }
 
-    function connectVoiceChain(ctx, source, gain, token) {
-      let node = source;
+    function buildLayerSpecs(token, primarySample, vowelSample, userPitch, userSpeed) {
+      const full = Boolean(token.full);
+      const jitter = full ? 1 : (0.97 + Math.random() * 0.06);
+      const effectivePitch = full ? (1 + (userPitch - 1) * 0.7) : userPitch;
+      const baseRate = Math.max(0.45, Math.min(2.4, (token.rate || 1.0) * effectivePitch * jitter));
+      const speedScale = Math.pow(userSpeed, 0.45);
 
-      if (token.highpass) {
-        const hp = ctx.createBiquadFilter();
-        hp.type = "highpass";
-        hp.frequency.setValueAtTime(token.highpass, ctx.currentTime);
-        node.connect(hp);
-        node = hp;
+      if (token.mode === "blend" && primarySample && vowelSample) {
+        const onsetRate = Math.max(0.45, Math.min(2.4, baseRate * 1.01));
+        const onsetPlayable = Math.max(0.035, (primarySample.buffer.duration - primarySample.offset) / onsetRate);
+        const onsetClip = Math.min(onsetPlayable, (token.onsetDurationSec || 0.068) / speedScale);
+
+        const vowelDelay = Math.max(0.01, (token.vowelStartDelaySec || 0.016) / speedScale);
+        const vowelPlayable = Math.max(0.04, (vowelSample.buffer.duration - vowelSample.offset) / baseRate);
+        const vowelClip = Math.min(vowelPlayable, (token.vowelDurationSec || 0.098) / speedScale);
+
+        return [
+          {
+            sample: primarySample,
+            startOffsetSec: 0,
+            rate: onsetRate,
+            glideFrom: null,
+            filter: null,
+            peakGain: token.onsetGain ?? 0.86,
+            attackSec: 0.006,
+            clipDuration: onsetClip,
+            full: false
+          },
+          {
+            sample: vowelSample,
+            startOffsetSec: vowelDelay,
+            rate: baseRate,
+            glideFrom: token.glideFrom ? Math.max(0.45, Math.min(2.4, (token.glideFrom / (token.rate || 1.0)) * baseRate)) : null,
+            filter: token.filter || null,
+            peakGain: token.vowelGain ?? 0.54,
+            attackSec: 0.012,
+            clipDuration: vowelClip,
+            full: false
+          }
+        ];
       }
 
-      if (token.lowpass) {
-        const lp = ctx.createBiquadFilter();
-        lp.type = "lowpass";
-        lp.frequency.setValueAtTime(token.lowpass, ctx.currentTime);
-        node.connect(lp);
-        node = lp;
-      }
+      const playableDuration = Math.max(0.04, (primarySample.buffer.duration - primarySample.offset) / baseRate);
+      const durScale = token.durationScale || 1.0;
+      const speedAdjustedCap = (0.132 * durScale) / speedScale;
+      const clipDuration = full ? playableDuration : Math.min(playableDuration, speedAdjustedCap);
 
-      if (token.filterFreq && token.filterGain) {
-        const eq = ctx.createBiquadFilter();
-        eq.type = "peaking";
-        eq.frequency.setValueAtTime(token.filterFreq, ctx.currentTime);
-        eq.Q.setValueAtTime(1.6, ctx.currentTime);
-        eq.gain.setValueAtTime(token.filterGain, ctx.currentTime);
-        node.connect(eq);
-        node = eq;
-      }
-
-      node.connect(gain);
-      gain.connect(ctx.destination);
+      return [
+        {
+          sample: primarySample,
+          startOffsetSec: 0,
+          rate: baseRate,
+          glideFrom: token.glideFrom ? Math.max(0.45, Math.min(2.4, (token.glideFrom / (token.rate || 1.0)) * baseRate)) : null,
+          filter: token.filter || null,
+          peakGain: token.gain ?? 0.90,
+          attackSec: 0.008,
+          clipDuration,
+          full
+        }
+      ];
     }
 
-    function trackSource(source) {
-      activeSources.add(source);
-      source.onended = () => activeSources.delete(source);
-    }
+    // AB-5: 엔진 중단과 노드 준비·예약 예외 구분 + 부분 생성 소스 즉시 정리
+    function playToken(targetCtx, token, primarySample, vowelSample, userPitch, userSpeed) {
+      if (!isContextUsable(targetCtx)) {
+        const reason = getContextFailureReason(targetCtx);
+        logAudioDiagnostic(reason, "play_precheck", targetCtx);
+        return { ok: false, reason, stage: "play_precheck", contextState: getContextState(targetCtx) };
+      }
 
-    // 재생 직전 엔진 상태를 재확인하고, 엔진 중단과 샘플 부재를 구분해 반환
-    function playToken(ctx, token, onsetSample, vowelSample, userPitch, userSpeed) {
-      if (!isContextUsable(ctx)) {
-        return { ok: false, reason: "audio_interrupted" };
+      if (!primarySample || !primarySample.buffer) {
+        return { ok: false, reason: "load_error", stage: "sample_missing", contextState: getContextState(targetCtx) };
       }
-      if (!onsetSample && !vowelSample) {
-        return { ok: false, reason: "no_sample" };
-      }
+
+      const specs = buildLayerSpecs(token, primarySample, vowelSample, userPitch, userSpeed);
+      const prepared = [];
+      const createdNodes = [];
+      const startedSources = [];
+      let stage = "node_create";
 
       try {
-        const now = ctx.currentTime;
+        const baseNow = targetCtx.currentTime;
 
-        if (token.full && vowelSample) {
-          const source = ctx.createBufferSource();
-          const gain = ctx.createGain();
-          const effectivePitch = 1 + (userPitch - 1) * 0.7;
-          const rate = clamp(token.vowelRate * effectivePitch, 0.5, 2.2);
+        // 1단계: 모든 레이어 노드 생성 및 파라미터 준비
+        for (const spec of specs) {
+          const source = targetCtx.createBufferSource();
+          createdNodes.push(source);
 
-          source.buffer = vowelSample.buffer;
-          source.playbackRate.setValueAtTime(rate, now);
-          gain.gain.setValueAtTime(0.001, now);
-          gain.gain.linearRampToValueAtTime(0.92, now + 0.008);
+          let filter = null;
+          if (spec.filter) {
+            filter = targetCtx.createBiquadFilter();
+            createdNodes.push(filter);
+          }
 
-          source.connect(gain);
-          gain.connect(ctx.destination);
-          trackSource(source);
-          source.start(now, vowelSample.offset);
-          return { ok: true };
+          const gain = targetCtx.createGain();
+          createdNodes.push(gain);
+
+          source.buffer = spec.sample.buffer;
+
+          const startAt = baseNow + spec.startOffsetSec;
+          if (spec.glideFrom) {
+            source.playbackRate.setValueAtTime(spec.glideFrom, startAt);
+            source.playbackRate.exponentialRampToValueAtTime(spec.rate, startAt + Math.min(0.032, spec.clipDuration * 0.45));
+          } else {
+            source.playbackRate.setValueAtTime(spec.rate, startAt);
+          }
+
+          if (filter) {
+            filter.type = "peaking";
+            filter.frequency.setValueAtTime(spec.filter.freq, startAt);
+            filter.Q.setValueAtTime(spec.filter.q, startAt);
+            filter.gain.setValueAtTime(spec.filter.gain, startAt);
+          }
+
+          gain.gain.setValueAtTime(0.001, startAt);
+          gain.gain.linearRampToValueAtTime(spec.peakGain, startAt + spec.attackSec);
+
+          if (!spec.full) {
+            const fadeStart = Math.max(spec.attackSec + 0.012, spec.clipDuration - 0.026);
+            gain.gain.setValueAtTime(spec.peakGain, startAt + fadeStart);
+            gain.gain.exponentialRampToValueAtTime(0.001, startAt + spec.clipDuration);
+          }
+
+          prepared.push({ source, filter, gain, spec, startAt });
         }
 
-        const jitter = 0.97 + Math.random() * 0.06;
-        const hasBoth = Boolean(onsetSample && vowelSample);
-        const speedCurve = Math.pow(userSpeed, 0.42);
-        const lengthScale = token.lengthScale || 1.0;
-
-        let vowelStart = now;
-        if (hasBoth) {
-          const onsetSource = ctx.createBufferSource();
-          const onsetGainNode = ctx.createGain();
-          const onsetRate = clamp((token.onsetRate || 1.0) * userPitch * jitter, 0.5, 2.5);
-          const onsetPlayable = Math.max(
-            0.025,
-            (onsetSample.buffer.duration - onsetSample.offset) / onsetRate
-          );
-          const baseOnsetDur = token.isGlideOnset ? 0.038 : 0.044;
-          const onsetDur = Math.min(
-            onsetPlayable,
-            clamp(baseOnsetDur / Math.pow(userSpeed, 0.35), 0.024, 0.056)
-          );
-          const peakGain = token.onsetGain || 0.72;
-
-          onsetSource.buffer = onsetSample.buffer;
-          onsetSource.playbackRate.setValueAtTime(onsetRate, now);
-
-          onsetGainNode.gain.setValueAtTime(0.001, now);
-          onsetGainNode.gain.linearRampToValueAtTime(peakGain, now + 0.005);
-          onsetGainNode.gain.setValueAtTime(peakGain, now + Math.max(0.008, onsetDur * 0.42));
-          onsetGainNode.gain.exponentialRampToValueAtTime(0.001, now + onsetDur);
-
-          onsetSource.connect(onsetGainNode);
-          onsetGainNode.connect(ctx.destination);
-          trackSource(onsetSource);
-          onsetSource.start(now, onsetSample.offset);
-          onsetSource.stop(now + onsetDur + 0.008);
-
-          vowelStart = now + onsetDur * 0.44;
+        // 2단계: 모든 레이어 노드 연결
+        stage = "node_connect";
+        for (const item of prepared) {
+          if (item.filter) {
+            item.source.connect(item.filter);
+            item.filter.connect(item.gain);
+          } else {
+            item.source.connect(item.gain);
+          }
+          item.gain.connect(targetCtx.destination);
         }
 
-        const primarySample = vowelSample || onsetSample;
-        const source = ctx.createBufferSource();
-        const gain = ctx.createGain();
-        let baseRate = (token.vowelRate || 1.0) * userPitch * jitter;
-        if (token.inflection === "exclaim") baseRate *= 1.06;
-        const finalRate = clamp(baseRate, 0.45, 2.4);
+        // 3단계: 재생 시작/정지 예약
+        stage = "node_schedule";
+        for (const item of prepared) {
+          const { source, spec, startAt } = item;
+          source.onended = () => {
+            activeSources.delete(source);
+          };
+          source.start(startAt, spec.sample.offset);
+          startedSources.push(source);
+          activeSources.add(source);
 
-        const playable = Math.max(
-          0.04,
-          (primarySample.buffer.duration - primarySample.offset) / finalRate
-        );
-        const targetCap = (hasBoth ? 0.118 : 0.128) * lengthScale / speedCurve;
-        const clipDuration = Math.min(playable, clamp(targetCap, 0.055, 0.19));
-
-        source.buffer = primarySample.buffer;
-
-        if (token.pitchGlide === "w") {
-          source.playbackRate.setValueAtTime(clamp(finalRate * 0.88, 0.45, 2.4), vowelStart);
-          source.playbackRate.exponentialRampToValueAtTime(
-            finalRate,
-            vowelStart + Math.min(0.034, clipDuration * 0.45)
-          );
-        } else if (token.pitchGlide === "y") {
-          source.playbackRate.setValueAtTime(clamp(finalRate * 1.13, 0.45, 2.4), vowelStart);
-          source.playbackRate.exponentialRampToValueAtTime(
-            finalRate,
-            vowelStart + Math.min(0.03, clipDuration * 0.4)
-          );
-        } else {
-          source.playbackRate.setValueAtTime(finalRate, vowelStart);
+          if (!spec.full) {
+            source.stop(startAt + spec.clipDuration + 0.012);
+          }
         }
-
-        if (token.inflection === "question") {
-          const riseEnd = vowelStart + clipDuration;
-          source.playbackRate.setValueAtTime(finalRate, vowelStart + clipDuration * 0.35);
-          source.playbackRate.exponentialRampToValueAtTime(clamp(finalRate * 1.18, 0.5, 2.5), riseEnd);
-        }
-
-        const attackTime = hasBoth ? 0.015 : 0.008;
-        const fadeStart = Math.max(attackTime + 0.012, clipDuration - 0.028);
-        gain.gain.setValueAtTime(0.001, vowelStart);
-        gain.gain.linearRampToValueAtTime(0.92, vowelStart + attackTime);
-        gain.gain.setValueAtTime(0.92, vowelStart + fadeStart);
-        gain.gain.exponentialRampToValueAtTime(0.001, vowelStart + clipDuration);
-
-        connectVoiceChain(ctx, source, gain, token);
-        trackSource(source);
-        source.start(vowelStart, primarySample.offset);
-        source.stop(vowelStart + clipDuration + 0.012);
 
         return { ok: true };
       } catch {
-        return { ok: false, reason: "audio_interrupted" };
+        // 부분 시작/생성된 소스 및 노드 정리
+        for (const src of startedSources) {
+          activeSources.delete(src);
+          try {
+            src.onended = null;
+            src.stop();
+          } catch {}
+        }
+        for (const node of createdNodes) {
+          try {
+            node.disconnect();
+          } catch {}
+        }
+
+        const stillRunning = isContextUsable(targetCtx);
+        const reason = stillRunning ? "playback_error" : getContextFailureReason(targetCtx);
+        if (!stillRunning && targetCtx === audioCtx) {
+          needsAudioRecreate = true;
+        }
+        logAudioDiagnostic(reason, stage, targetCtx);
+        return { ok: false, reason, stage, contextState: getContextState(targetCtx) };
       }
     }
 
-    function stopAllSources() {
-      for (const src of activeSources) {
-        try {
-          src.stop();
-        } catch {}
-      }
-      activeSources.clear();
-    }
-
-    function sleep(ms) {
-      return new Promise((resolve) => setTimeout(resolve, ms));
-    }
-
-    async function speakText(text) {
-      const tokens = tokenizeText(text);
-      const hasSound = tokens.some((t) => t.type === "sound");
-
-      if (!hasSound) {
-        showNotice("재생할 글자를 입력해 주세요.");
-        textInput.focus();
-        return;
-      }
-
-      // 이전 미리듣기·잔여 소리를 정리하고 첫 await 전에 동기적으로 오디오 복구 시작
+    function cancelLeafPreview({ stopAudio = false } = {}) {
       leafToken++;
-      stopAllSources();
-      const myToken = ++playbackToken;
-      clearNotice();
-      setPlayingState(true);
-      playBtn.classList.add("loading");
-
-      const audioStatusPromise = ensureAudioContext();
-      const audioStatus = await audioStatusPromise;
-      if (myToken !== playbackToken || document.hidden) return;
-
-      if (!audioStatus.ok) {
-        playBtn.classList.remove("loading");
-        setPlayingState(false);
-        showAudioError(audioStatus.reason);
-        return;
-      }
-
-      const targetCtx = audioStatus.ctx;
-      const neededNamesSet = new Set();
-      for (const token of tokens) {
-        if (token.type !== "sound") continue;
-        if (token.onset) neededNamesSet.add(token.onset);
-        if (token.vowel) neededNamesSet.add(token.vowel);
-      }
-
-      const totalUnique = neededNamesSet.size;
-      const failedLoadNames = new Set();
-      const runSounds = new Map();
-
-      for (const name of neededNamesSet) {
-        const p = loadSound(name, targetCtx).then((result) => {
-          if (!result.ok && result.reason === "load_error") {
-            failedLoadNames.add(name);
-          }
-          return result;
-        });
-        runSounds.set(name, p);
-      }
-
-      let anyPlayed = false;
-      let audioInterrupted = false;
-
-      for (const token of tokens) {
-        if (myToken !== playbackToken || document.hidden) return;
-        if (!isContextUsable(targetCtx)) {
-          audioInterrupted = true;
-          break;
-        }
-        if (failedLoadNames.size === totalUnique) break;
-
-        if (token.type === "pause") {
-          await sleep(Math.max(25, Math.round(token.delay / getSpeed())));
-          continue;
-        }
-
-        const onsetPromise = token.onset
-          ? runSounds.get(token.onset)
-          : Promise.resolve({ ok: true, sample: null });
-        const vowelPromise = token.vowel
-          ? runSounds.get(token.vowel)
-          : Promise.resolve({ ok: true, sample: null });
-
-        const [onsetRes, vowelRes] = await Promise.all([onsetPromise, vowelPromise]);
-        if (myToken !== playbackToken || document.hidden) return;
-
-        // 음원 로딩 완료 직후 엔진 상태와 종료 여부를 재확인
-        if (
-          !isContextUsable(targetCtx) ||
-          onsetRes.reason === "context_closed" ||
-          vowelRes.reason === "context_closed"
-        ) {
-          audioInterrupted = true;
-          break;
-        }
-
-        playBtn.classList.remove("loading");
-
-        const onsetSample = onsetRes.ok ? onsetRes.sample : null;
-        const vowelSample = vowelRes.ok ? vowelRes.sample : null;
-
-        if (!onsetSample && !vowelSample) {
-          if (failedLoadNames.size === totalUnique) break;
-          continue;
-        }
-
-        const playResult = playToken(
-          targetCtx,
-          token,
-          onsetSample,
-          vowelSample,
-          getPitch(),
-          getSpeed()
-        );
-        if (!playResult.ok) {
-          if (playResult.reason === "audio_interrupted") {
-            audioInterrupted = true;
-            break;
-          }
-          continue;
-        }
-
-        anyPlayed = true;
-        triggerLeafHop(token.bigHop);
-
-        await sleep(Math.max(28, Math.round(token.delay / getSpeed())));
-      }
-
-      if (myToken !== playbackToken) return;
-      playBtn.classList.remove("loading");
-
-      if (document.hidden) {
-        setPlayingState(false);
-        return;
-      }
-
-      if (audioInterrupted) {
+      if (stopAudio) {
         stopAllSources();
-        setPlayingState(false);
-        showAudioError("audio_interrupted");
-        return;
       }
-
-      if (!anyPlayed) {
-        setPlayingState(false);
-        showSoundLoadError();
-        return;
-      }
-
-      await sleep(150);
-      if (myToken !== playbackToken) return;
-      setPlayingState(false);
     }
 
-    function stopSpeaking() {
+    function stopSpeaking({ clearMsg = false } = {}) {
       playbackToken++;
-      leafToken++;
       stopAllSources();
-      playBtn.classList.remove("loading");
+      setLoadingState(false);
       setPlayingState(false);
+      if (clearMsg) {
+        clearNotice();
+      }
     }
 
     function handlePageHide() {
       playbackToken++;
       leafToken++;
       stopAllSources();
-      playBtn.classList.remove("loading");
+      setLoadingState(false);
       setPlayingState(false);
-
-      if (audioCtx && audioCtx.state === "running") {
-        audioCtx.suspend().catch(() => {});
-      }
     }
 
     document.addEventListener("visibilitychange", () => {
@@ -1779,84 +1673,213 @@
 
     window.addEventListener("pagehide", handlePageHide);
 
-    // BFCache 복원 시 자동 재생 없이 UI만 깨끗하게 정리
     window.addEventListener("pageshow", (e) => {
       if (e.persisted) {
-        playbackToken++;
-        leafToken++;
-        stopAllSources();
-        playBtn.classList.remove("loading");
-        setPlayingState(false);
+        handlePageHide();
       }
     });
 
-    // 잎사귀 미리듣기: 말하기와 동일한 동기적 오디오 복구 + 로딩 후 재확인 적용
-    leafBtn.addEventListener("click", async () => {
-      if (isPlaying) {
-        stopSpeaking();
-      } else {
-        playbackToken++;
+    async function speakText(content, audioInit) {
+      const myToken = ++playbackToken;
+      let tokens;
+
+      try {
+        tokens = tokenizeText(content);
+      } catch {
+        logAudioDiagnostic("tokenize_error", "tokenize", audioInit.ctx);
+        if (myToken === playbackToken) {
+          setLoadingState(false);
+          setPlayingState(false);
+          showNotice(MESSAGES.tokenizeError, true);
+        }
+        return;
       }
 
-      const myLeaf = ++leafToken;
+      const neededNames = new Set();
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t.type === "sound") {
+          if (t.name) neededNames.add(t.name);
+          if (t.vowelName) neededNames.add(t.vowelName);
+        }
+      }
+
+      if (neededNames.size === 0) {
+        if (myToken === playbackToken) {
+          setLoadingState(false);
+          setPlayingState(false);
+          showNotice(MESSAGES.empty, false);
+        }
+        return;
+      }
+
+      setPlayingState(true);
+      setLoadingState(true);
       clearNotice();
 
-      const audioStatusPromise = ensureAudioContext();
-      const audioStatus = await audioStatusPromise;
-      if (myLeaf !== leafToken || document.hidden) return;
-
-      if (!audioStatus.ok) {
-        showAudioError(audioStatus.reason);
+      if (!audioInit.ok) {
+        if (myToken === playbackToken) {
+          setLoadingState(false);
+          setPlayingState(false);
+          showFailureNotice(audioInit.reason);
+        }
         return;
       }
 
-      const targetCtx = audioStatus.ctx;
+      const ready = await audioInit.readyPromise;
+      if (myToken !== playbackToken) return;
+
+      if (!ready.ok || !isContextUsable(ready.ctx)) {
+        setLoadingState(false);
+        setPlayingState(false);
+        showFailureNotice(ready.ok ? getContextFailureReason(ready.ctx) : ready.reason);
+        return;
+      }
+
+      const targetCtx = ready.ctx;
+
+      // 필요한 음원을 병렬로 미리 요청하되 첫 음원부터 준비되는 대로 재생
+      for (const name of neededNames) {
+        loadSound(targetCtx, name);
+      }
+
+      let hasStartedSound = false;
+
+      for (let i = 0; i < tokens.length; i++) {
+        if (myToken !== playbackToken) return;
+
+        const token = tokens[i];
+        const currentSpeed = getSpeed();
+        const currentPitch = getPitch();
+
+        if (token.type === "pause") {
+          await sleep(Math.max(24, Math.round(token.delay / currentSpeed)));
+          continue;
+        }
+
+        const primaryPromise = loadSound(targetCtx, token.name);
+        const vowelPromise = token.vowelName ? loadSound(targetCtx, token.vowelName) : null;
+        const [primaryRes, vowelRes] = vowelPromise
+          ? await Promise.all([primaryPromise, vowelPromise])
+          : [await primaryPromise, null];
+
+        if (myToken !== playbackToken) return;
+
+        if (!isContextUsable(targetCtx)) {
+          stopAllSources();
+          setLoadingState(false);
+          setPlayingState(false);
+          showFailureNotice(getContextFailureReason(targetCtx));
+          return;
+        }
+
+        if (!primaryRes || !primaryRes.ok) {
+          const reason = primaryRes ? primaryRes.reason : "load_error";
+          stopAllSources();
+          setLoadingState(false);
+          setPlayingState(false);
+          showFailureNotice(reason);
+          return;
+        }
+
+        const vowelSample = vowelRes && vowelRes.ok ? vowelRes.sample : null;
+        const playRes = playToken(targetCtx, token, primaryRes.sample, vowelSample, currentPitch, currentSpeed);
+
+        if (myToken !== playbackToken) {
+          stopAllSources();
+          return;
+        }
+
+        if (!playRes.ok) {
+          stopAllSources();
+          setLoadingState(false);
+          setPlayingState(false);
+          showFailureNotice(playRes.reason);
+          return;
+        }
+
+        if (!hasStartedSound) {
+          hasStartedSound = true;
+          setLoadingState(false);
+        }
+
+        triggerLeafHop(token.bigHop);
+        await sleep(Math.max(26, Math.round(token.delay / currentSpeed)));
+      }
+
+      await sleep(150);
+      if (myToken === playbackToken) {
+        setLoadingState(false);
+        setPlayingState(false);
+      }
+    }
+
+    // AB-3: 잎사귀 미리듣기 연타 시 직전 미리듣기 소스·요청 모두 교체
+    leafBtn.addEventListener("click", async () => {
+      const audioInit = ensureAudioContextSync();
+
+      if (isPlaying) {
+        stopSpeaking({ clearMsg: true });
+      } else {
+        clearNotice();
+      }
+
+      cancelLeafPreview({ stopAudio: true });
+      const myLeafToken = ++leafToken;
+
+      if (!audioInit.ok) {
+        if (myLeafToken === leafToken) {
+          showFailureNotice(audioInit.reason);
+        }
+        return;
+      }
+
+      const ready = await audioInit.readyPromise;
+      if (myLeafToken !== leafToken) return;
+
+      if (!ready.ok || !isContextUsable(ready.ctx)) {
+        showFailureNotice(ready.ok ? getContextFailureReason(ready.ctx) : ready.reason);
+        return;
+      }
+
+      const targetCtx = ready.ctx;
       const pick = CHIRP_SAMPLES[Math.floor(Math.random() * CHIRP_SAMPLES.length)];
       const isSpecial = pick === "deska" || pick === "gwah";
-      const result = await loadSound(pick, targetCtx);
-      if (myLeaf !== leafToken || document.hidden) return;
 
-      if (!isContextUsable(targetCtx) || result.reason === "context_closed") {
-        showAudioError("audio_interrupted");
+      const sampleRes = await loadSound(targetCtx, pick);
+      if (myLeafToken !== leafToken) return;
+
+      if (!isContextUsable(targetCtx)) {
+        showFailureNotice(getContextFailureReason(targetCtx));
         return;
       }
 
-      if (!result.ok || !result.sample) {
-        showSoundLoadError();
+      if (!sampleRes || !sampleRes.ok) {
+        showFailureNotice(sampleRes ? sampleRes.reason : "load_error");
         return;
       }
+
+      stopAllSources();
 
       const previewToken = {
         type: "sound",
-        onset: null,
-        vowel: pick,
-        isGlideOnset: false,
-        onsetRate: 1.0,
-        onsetGain: 0.72,
-        vowelRate: 1.02,
-        filterFreq: null,
-        filterGain: 0,
-        lowpass: null,
-        highpass: null,
-        pitchGlide: null,
-        inflection: "normal",
+        mode: "single",
+        name: pick,
+        rate: 1.02,
+        gain: 0.92,
         full: isSpecial,
-        bigHop: isSpecial,
-        lengthScale: 1.0
+        bigHop: isSpecial
       };
 
-      const playResult = playToken(
-        targetCtx,
-        previewToken,
-        null,
-        result.sample,
-        getPitch(),
-        getSpeed()
-      );
-      if (!playResult.ok) {
-        if (playResult.reason === "audio_interrupted") {
-          showAudioError("audio_interrupted");
-        }
+      const playRes = playToken(targetCtx, previewToken, sampleRes.sample, null, getPitch(), getSpeed());
+      if (myLeafToken !== leafToken) {
+        stopAllSources();
+        return;
+      }
+
+      if (!playRes.ok) {
+        stopAllSources();
+        showFailureNotice(playRes.reason);
         return;
       }
 
@@ -1865,26 +1888,70 @@
 
     playBtn.addEventListener("click", () => {
       if (isPlaying) {
-        stopSpeaking();
+        stopSpeaking({ clearMsg: true });
         return;
       }
 
       const content = textInput.value.trim();
       if (!content) {
-        showNotice("재생할 글자를 입력해 주세요.");
+        cancelLeafPreview({ stopAudio: true });
+        showNotice(MESSAGES.empty, false);
         textInput.focus();
         return;
       }
 
-      speakText(content);
+      if (content.length > MAX_INPUT_LENGTH) {
+        cancelLeafPreview({ stopAudio: true });
+        showNotice(MESSAGES.tooLong, true);
+        return;
+      }
+
+      const audioInit = ensureAudioContextSync();
+      cancelLeafPreview({ stopAudio: true });
+      speakText(content, audioInit);
     });
 
+    // AB-4: Enter 반복 입력 차단 + 줄바꿈 방지 + Shift+Enter/한글 IME 유지
     textInput.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
+        if (e.repeat) return;
         playBtn.click();
       }
+    });
+
+    pitchSlider.addEventListener("input", () => {
+      updateSliderVisual(pitchSlider, pitchValue);
+      saveSettings();
+    });
+
+    speedSlider.addEventListener("input", () => {
+      updateSliderVisual(speedSlider, speedValue);
+      saveSettings();
+    });
+
+    resetBtn.addEventListener("click", () => {
+      pitchSlider.value = "1.00";
+      speedSlider.value = "1.00";
+      updateSliderVisual(pitchSlider, pitchValue);
+      updateSliderVisual(speedSlider, speedValue);
+      saveSettings();
+      triggerLeafHop(false);
+    });
+
+    textInput.addEventListener("input", () => {
+      updateClearButton();
+      if (noticeEl.textContent) {
+        clearNotice();
+      }
+    });
+
+    clearBtn.addEventListener("click", () => {
+      textInput.value = "";
+      updateClearButton();
+      clearNotice();
+      textInput.focus();
     });
 
     loadSettings();
