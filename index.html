@@ -598,7 +598,7 @@
       tokenizeError: "텍스트를 처리하지 못했어요. 내용을 줄이거나 수정해 다시 시도해 주세요."
     };
 
-    // 한글 발음 밸런스 튜닝 (이전 단일 샘플 옹알이와 직전 블렌딩 A의 중간 지점)
+    // 한글 발음 밸런스 튜닝 (이전 버전과 블렌딩 A의 중간 지점)
     const HANGUL_BLEND_TUNING = {
       onsetGain: 0.86,
       vowelMixGain: 0.54,
@@ -614,6 +614,23 @@
       aspiratedPitchBoost: 1.03
     };
 
+    // 영문 발음 밸런스 튜닝 (음절 본체 + 짧은 자음 탭으로 생략감 해소)
+    const ENGLISH_TUNING = {
+      syllableDelayMs: 72,
+      onsetGain: 0.84,
+      vowelMixGain: 0.52,
+      soloVowelGain: 0.88,
+      onsetDurationSec: 0.062,
+      vowelStartDelaySec: 0.015,
+      vowelDurationSec: 0.090,
+      leadingTapDelayMs: 44,
+      medialTapDelayMs: 46,
+      finalTapDelayMs: 48,
+      finalPairTapDelayMs: 44,
+      tapGain: 0.74,
+      tapDurationScale: 0.56
+    };
+
     // 초성 19개 (ㅇ은 무음이므로 null)
     const CHO_MAP = [
       "g", "k", "n", "d", "t", "r", "m", "b", "p",
@@ -624,7 +641,7 @@
     const ASPIRATED_CHO_SET = new Set([14, 15, 16, 17]); // ㅊ, ㅋ, ㅌ, ㅍ
     const SONORANT_JONG_SET = new Set([4, 8, 16, 21]);   // ㄴ, ㄹ, ㅁ, ㅇ
 
-    // 중성 21개 프로파일 (부드러운 피킹 EQ + 이중모음 미세 피치 글라이드)
+    // 중성 21개 프로파일
     const JUNG_PROFILES = [
       { sample: "a", pitch: 1.02 },                                                               // ㅏ
       { sample: "e", pitch: 1.05, filter: { freq: 1550, q: 1.2, gain: 2.5 } },                    // ㅐ
@@ -1027,7 +1044,6 @@
         }
 
         if (!result.ok) {
-          // 만료/실패한 동일 항목만 캐시에서 제거하여 다음 입력에서 재시도 가능
           if (cache.get(name) === promise) {
             cache.delete(name);
           }
@@ -1043,6 +1059,14 @@
       return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
     }
 
+    function isAsciiUpper(code) {
+      return code >= 65 && code <= 90;
+    }
+
+    function isAsciiLower(code) {
+      return code >= 97 && code <= 122;
+    }
+
     function isEnglishVowelChar(ch, idx, word) {
       if (ch === "a" || ch === "e" || ch === "i" || ch === "o" || ch === "u") return true;
       if (ch === "y") {
@@ -1055,47 +1079,156 @@
       return false;
     }
 
-    function mapEnglishConsonant(cluster) {
-      if (!cluster) return null;
-      if (cluster.startsWith("th")) return "t";
-      if (cluster.startsWith("sh")) return "s";
-      if (cluster.startsWith("ch")) return "c";
-      if (cluster.startsWith("ph")) return "f";
-      if (cluster.startsWith("wh")) return "w";
-      if (cluster.startsWith("qu")) return "k";
-      if (cluster.startsWith("ck")) return "k";
-      if (cluster.startsWith("ng")) return "n";
-      if (cluster.startsWith("gh")) return "g";
-      const ch = cluster[0];
-      if (ch === "x") return "z";
-      if (ch === "q") return "k";
-      return ch;
+    function isHiatusVowelPair(prevVowel, nextVowel) {
+      if (nextVowel === "a" && (prevVowel === "i" || prevVowel === "u")) return true;
+      if (nextVowel === "o" && (prevVowel === "i" || prevVowel === "e" || prevVowel === "u")) return true;
+      if (nextVowel === "u" && prevVowel === "i") return true;
+      return false;
+    }
+
+    // 영문 자음군을 실제 발음 단위 배열로 파싱 (이중자음·중복 철자·묵음 정리)
+    function parseEnglishConsonantUnits(cluster, isWordStart) {
+      const units = [];
+      let i = 0;
+      const len = cluster.length;
+
+      while (i < len) {
+        const ch = cluster[i];
+        const two = i + 1 < len ? ch + cluster[i + 1] : "";
+        let mapped = null;
+
+        if (isWordStart && i === 0 && (two === "kn" || two === "wr")) {
+          mapped = two[1];
+          i += 2;
+        } else if (two === "gh") {
+          if (isWordStart && i === 0) mapped = "g";
+          i += 2;
+        } else if (two === "th") {
+          mapped = "t";
+          i += 2;
+        } else if (two === "sh") {
+          mapped = "s";
+          i += 2;
+        } else if (two === "ch") {
+          mapped = "c";
+          i += 2;
+        } else if (two === "ph") {
+          mapped = "f";
+          i += 2;
+        } else if (two === "wh") {
+          mapped = "w";
+          i += 2;
+        } else if (two === "ck" || two === "qu") {
+          mapped = "k";
+          i += 2;
+        } else if (two === "ng") {
+          mapped = "n";
+          i += 2;
+        } else {
+          while (i < len && cluster[i] === ch) i++;
+          mapped = ch === "q" ? "k" : ch;
+        }
+
+        if (mapped && units[units.length - 1] !== mapped) {
+          units.push(mapped);
+        }
+      }
+
+      return units;
     }
 
     function mapEnglishVowel(cluster) {
-      if (!cluster) return { sample: "a", pitch: 1.0 };
-      if (cluster.includes("ee") || cluster.includes("ea") || cluster.includes("i") || cluster.includes("y")) {
-        return { sample: "i", pitch: 1.06 };
+      if (!cluster) return { sample: "a", pitch: 1.01 };
+      if (cluster.startsWith("ee") || cluster.startsWith("ea") || cluster.startsWith("ie")) {
+        return { sample: "i", pitch: 1.07 };
       }
-      if (cluster.includes("oo") || cluster.includes("u")) {
-        return { sample: "u", pitch: 0.94 };
+      if (cluster.startsWith("ai") || cluster.startsWith("ay") || cluster.startsWith("ei") || cluster.startsWith("ey")) {
+        return { sample: "e", pitch: 1.05 };
       }
-      if (cluster.includes("o")) {
+      if (cluster.startsWith("oo") || cluster.startsWith("ue") || cluster.startsWith("ui")) {
+        return { sample: "u", pitch: 0.93 };
+      }
+      if (
+        cluster.startsWith("ou") || cluster.startsWith("ow") ||
+        cluster.startsWith("au") || cluster.startsWith("aw") ||
+        cluster.startsWith("oi") || cluster.startsWith("oy") ||
+        cluster.startsWith("oa")
+      ) {
         return { sample: "o", pitch: 0.96 };
       }
-      if (cluster.includes("e")) {
-        return { sample: "e", pitch: 1.04 };
-      }
-      return { sample: "a", pitch: 1.01 };
+
+      const first = cluster[0];
+      if (first === "e") return { sample: "e", pitch: 1.04 };
+      if (first === "i" || first === "y") return { sample: "i", pitch: 1.07 };
+      if (first === "o") return { sample: "o", pitch: 0.95 };
+      if (first === "u") return { sample: "u", pitch: 0.95 };
+      return { sample: "a", pitch: 1.02 };
     }
 
-    // AB-1: spread(push(...)) 없이 순차 push로 O(n) 영문 음절 압축
-    function appendEnglishTokens(outTokens, rawWord, isBeforeQuestion, isBeforeExclaim) {
-      let word = rawWord.toLowerCase();
+    function pushEnglishTap(outTokens, sampleName, delayMs) {
+      outTokens.push({
+        type: "sound",
+        mode: "single",
+        name: sampleName,
+        rate: 1.02,
+        gain: ENGLISH_TUNING.tapGain,
+        durationScale: ENGLISH_TUNING.tapDurationScale,
+        isConsonantTap: true,
+        full: false,
+        bigHop: false,
+        delay: delayMs
+      });
+    }
+
+    // AB-1: 전개(push(...)) 없이 순차 추가 + 음절 본체와 자음 탭의 균형 잡힌 영문 변환
+    function appendEnglishSubwordTokens(outTokens, rawSubword) {
+      let word = rawSubword.toLowerCase();
       if (!word) return;
 
-      // 단어 끝 묵음 e 정리 (예: make, time / 단, ee나 짧은 단어는 유지)
-      if (word.length > 2 && word.endsWith("e") && !word.endsWith("ee") && !word.endsWith("le")) {
+      // "aaa", "ooo" 같은 동일 모음 반복은 최대 3박자로 살림
+      if (word.length >= 3 && isEnglishVowelChar(word[0], 0, word)) {
+        let allSame = true;
+        for (let i = 1; i < word.length; i++) {
+          if (word[i] !== word[0]) {
+            allSame = false;
+            break;
+          }
+        }
+        if (allSame) {
+          const v = mapEnglishVowel(word[0]);
+          const count = Math.min(word.length, 3);
+          for (let i = 0; i < count; i++) {
+            outTokens.push({
+              type: "sound",
+              mode: "single",
+              name: v.sample,
+              rate: v.pitch,
+              gain: ENGLISH_TUNING.soloVowelGain,
+              full: false,
+              bigHop: false,
+              delay: ENGLISH_TUNING.syllableDelayMs
+            });
+          }
+          return;
+        }
+      }
+
+      // 단어 끝 "-le"(apple, mumble 등) 분리 / 그 외 묵음 끝 "e"(make, time 등) 정리
+      let hasSyllabicLe = false;
+      if (
+        word.length > 2 &&
+        word.endsWith("le") &&
+        !isEnglishVowelChar(word[word.length - 3], word.length - 3, word)
+      ) {
+        hasSyllabicLe = true;
+        word = word.slice(0, -2);
+      } else if (
+        word.length > 2 &&
+        word.endsWith("e") &&
+        !word.endsWith("ee") &&
+        !word.endsWith("ye") &&
+        !word.endsWith("oe")
+      ) {
         let hasEarlierVowel = false;
         for (let i = 0; i < word.length - 1; i++) {
           if (isEnglishVowelChar(word[i], i, word)) {
@@ -1108,41 +1241,55 @@
         }
       }
 
-      const startLen = outTokens.length;
       let idx = 0;
       const len = word.length;
+      let isFirstSyllable = true;
 
       while (idx < len) {
         const consStart = idx;
         while (idx < len && !isEnglishVowelChar(word[idx], idx, word)) {
-          idx++;
+          if (
+            word[idx] === "q" &&
+            idx + 1 < len &&
+            word[idx + 1] === "u" &&
+            idx + 2 < len &&
+            isEnglishVowelChar(word[idx + 2], idx + 2, word)
+          ) {
+            idx += 2;
+          } else {
+            idx++;
+          }
         }
-        const onsetCluster = word.slice(consStart, idx);
+        const consCluster = word.slice(consStart, idx);
 
         const vowelStart = idx;
         while (idx < len && isEnglishVowelChar(word[idx], idx, word)) {
+          if (idx > vowelStart && isHiatusVowelPair(word[idx - 1], word[idx])) {
+            break;
+          }
           idx++;
         }
         const vowelCluster = word.slice(vowelStart, idx);
 
         if (vowelCluster.length > 0) {
-          // 뒤에 모음이 더 없으면 남은 자음은 이 음절의 받침(coda)으로 흡수
-          let codaLen = 0;
-          if (idx < len) {
-            let look = idx;
-            while (look < len && !isEnglishVowelChar(word[look], look, word)) {
-              look++;
-            }
-            if (look === len) {
-              codaLen = look - idx;
-              idx = look;
+          const consUnits = parseEnglishConsonantUnits(consCluster, isFirstSyllable);
+          let onsetSound = null;
+
+          if (consUnits.length === 1) {
+            onsetSound = consUnits[0];
+          } else if (consUnits.length >= 2) {
+            if (isFirstSyllable) {
+              // 어두 자음군(stop, play, spring): 앞 자음은 짧은 탭, 뒤 자음은 음절 초성
+              pushEnglishTap(outTokens, consUnits[0], ENGLISH_TUNING.leadingTapDelayMs);
+              onsetSound = consUnits.length >= 3 ? consUnits[1] : consUnits[consUnits.length - 1];
+            } else {
+              // 음절 사이 자음군(somthing, welcome, computer): 앞 자음은 직전 음절 받침 탭, 끝 자음은 새 초성
+              pushEnglishTap(outTokens, consUnits[0], ENGLISH_TUNING.medialTapDelayMs);
+              onsetSound = consUnits[consUnits.length - 1];
             }
           }
 
-          const onsetSound = mapEnglishConsonant(onsetCluster);
           const vowelInfo = mapEnglishVowel(vowelCluster);
-          const delay = 74 + (codaLen > 0 ? 8 : 0);
-
           if (onsetSound) {
             outTokens.push({
               type: "sound",
@@ -1150,14 +1297,14 @@
               name: onsetSound,
               vowelName: vowelInfo.sample,
               rate: vowelInfo.pitch,
-              onsetGain: 0.84,
-              vowelGain: 0.48,
-              onsetDurationSec: 0.060,
-              vowelStartDelaySec: 0.015,
-              vowelDurationSec: 0.088,
+              onsetGain: ENGLISH_TUNING.onsetGain,
+              vowelGain: ENGLISH_TUNING.vowelMixGain,
+              onsetDurationSec: ENGLISH_TUNING.onsetDurationSec,
+              vowelStartDelaySec: ENGLISH_TUNING.vowelStartDelaySec,
+              vowelDurationSec: ENGLISH_TUNING.vowelDurationSec,
               full: false,
               bigHop: false,
-              delay
+              delay: ENGLISH_TUNING.syllableDelayMs
             });
           } else {
             outTokens.push({
@@ -1165,50 +1312,89 @@
               mode: "single",
               name: vowelInfo.sample,
               rate: vowelInfo.pitch,
-              gain: 0.88,
+              gain: ENGLISH_TUNING.soloVowelGain,
               full: false,
               bigHop: false,
-              delay
+              delay: ENGLISH_TUNING.syllableDelayMs
             });
           }
-        } else if (onsetCluster.length > 0) {
-          // 모음이 전혀 없는 약어(예: btw, kr)는 중복을 정리해 짧게 읽음
-          let cIdx = 0;
-          while (cIdx < onsetCluster.length) {
-            const slice = onsetCluster.slice(cIdx, cIdx + 2);
-            const mapped = mapEnglishConsonant(slice);
-            if (
-              slice === "th" || slice === "sh" || slice === "ch" ||
-              slice === "ph" || slice === "wh" || slice === "ck" ||
-              slice === "ng" || slice === "gh" || slice === "qu"
-            ) {
-              cIdx += 2;
-            } else {
-              const ch = onsetCluster[cIdx];
-              while (cIdx < onsetCluster.length && onsetCluster[cIdx] === ch) {
-                cIdx++;
-              }
-            }
-            if (mapped) {
+
+          isFirstSyllable = false;
+        } else if (consCluster.length > 0) {
+          const consUnits = parseEnglishConsonantUnits(consCluster, isFirstSyllable);
+
+          if (isFirstSyllable) {
+            // 모음이 없는 약어/의성어(btw, kr, hmm)
+            for (let u = 0; u < consUnits.length; u++) {
               outTokens.push({
                 type: "sound",
                 mode: "single",
-                name: mapped,
+                name: consUnits[u],
                 rate: 1.02,
-                gain: 0.86,
+                gain: 0.84,
+                durationScale: 0.82,
                 full: false,
                 bigHop: false,
-                delay: 72
+                delay: 64
               });
             }
+          } else if (consUnits.length === 1) {
+            // 단어 끝 단일 받침(cat, make, box, something)
+            pushEnglishTap(outTokens, consUnits[0], ENGLISH_TUNING.finalTapDelayMs);
+          } else if (consUnits.length >= 2) {
+            // 단어 끝 자음군(world -> r+d, and -> n+d, test -> s+t): 최대 2개 탭으로 리듬 보존
+            pushEnglishTap(outTokens, consUnits[0], ENGLISH_TUNING.finalPairTapDelayMs);
+            pushEnglishTap(outTokens, consUnits[consUnits.length - 1], ENGLISH_TUNING.finalTapDelayMs);
           }
         }
       }
 
-      if (outTokens.length > startLen) {
-        const lastToken = outTokens[outTokens.length - 1];
-        if (isBeforeQuestion) lastToken.rate *= 1.12;
-        else if (isBeforeExclaim) lastToken.rate *= 1.07;
+      if (hasSyllabicLe) {
+        outTokens.push({
+          type: "sound",
+          mode: "blend",
+          name: "l",
+          vowelName: "u",
+          rate: 0.96,
+          onsetGain: 0.78,
+          vowelGain: 0.44,
+          onsetDurationSec: 0.056,
+          vowelStartDelaySec: 0.014,
+          vowelDurationSec: 0.076,
+          full: false,
+          bigHop: false,
+          delay: 66
+        });
+      }
+    }
+
+    // camelCase 경계(예: animaleseBox)를 순차 분할해 각각 변환
+    function appendEnglishWordTokens(outTokens, rawWord, isBeforeQuestion, isBeforeExclaim) {
+      if (!rawWord) return;
+      const startLen = outTokens.length;
+      let partStart = 0;
+
+      for (let i = 1; i < rawWord.length; i++) {
+        if (isAsciiLower(rawWord.charCodeAt(i - 1)) && isAsciiUpper(rawWord.charCodeAt(i))) {
+          appendEnglishSubwordTokens(outTokens, rawWord.slice(partStart, i));
+          partStart = i;
+        }
+      }
+      appendEnglishSubwordTokens(outTokens, rawWord.slice(partStart));
+
+      if (outTokens.length > startLen && (isBeforeQuestion || isBeforeExclaim)) {
+        const boost = isBeforeQuestion ? 1.12 : 1.07;
+        const lastIdx = outTokens.length - 1;
+        outTokens[lastIdx].rate *= boost;
+        // 단어 끝이 짧은 자음 탭이면 바로 앞 모음 음절에도 억양 반영
+        if (outTokens[lastIdx].isConsonantTap) {
+          for (let j = lastIdx - 1; j >= startLen; j--) {
+            if (!outTokens[j].isConsonantTap) {
+              outTokens[j].rate *= boost;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1313,7 +1499,7 @@
             word += chars[i];
           }
           const afterWord = chars[i + 1] || "";
-          appendEnglishTokens(tokens, word, afterWord === "?", afterWord === "!");
+          appendEnglishWordTokens(tokens, word, afterWord === "?", afterWord === "!");
           continue;
         }
 
@@ -1515,7 +1701,7 @@
           glideFrom: token.glideFrom ? Math.max(0.45, Math.min(2.4, (token.glideFrom / (token.rate || 1.0)) * baseRate)) : null,
           filter: token.filter || null,
           peakGain: token.gain ?? 0.90,
-          attackSec: 0.008,
+          attackSec: token.isConsonantTap ? 0.006 : 0.008,
           clipDuration,
           full
         }
@@ -1543,7 +1729,6 @@
       try {
         const baseNow = targetCtx.currentTime;
 
-        // 1단계: 모든 레이어 노드 생성 및 파라미터 준비
         for (const spec of specs) {
           const source = targetCtx.createBufferSource();
           createdNodes.push(source);
@@ -1586,7 +1771,6 @@
           prepared.push({ source, filter, gain, spec, startAt });
         }
 
-        // 2단계: 모든 레이어 노드 연결
         stage = "node_connect";
         for (const item of prepared) {
           if (item.filter) {
@@ -1598,7 +1782,6 @@
           item.gain.connect(targetCtx.destination);
         }
 
-        // 3단계: 재생 시작/정지 예약
         stage = "node_schedule";
         for (const item of prepared) {
           const { source, spec, startAt } = item;
@@ -1616,7 +1799,6 @@
 
         return { ok: true };
       } catch {
-        // 부분 시작/생성된 소스 및 노드 정리
         for (const src of startedSources) {
           activeSources.delete(src);
           try {
@@ -1738,7 +1920,6 @@
 
       const targetCtx = ready.ctx;
 
-      // 필요한 음원을 병렬로 미리 요청하되 첫 음원부터 준비되는 대로 재생
       for (const name of neededNames) {
         loadSound(targetCtx, name);
       }
